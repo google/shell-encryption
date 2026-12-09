@@ -16,6 +16,7 @@
 #include "shell_encryption/rns/rns_polynomial.h"
 
 #include <cmath>
+#include <cstddef>
 #include <vector>
 
 #include "shell_encryption/dft_transformations.h"
@@ -215,13 +216,30 @@ absl::StatusOr<RnsPolynomial<ModularInt>> RnsPolynomial<ModularInt>::Substitute(
         absl::StrCat("Substitution power must be a non-negative odd "
                      "integer less than 2*n."));
   }
+  if (!is_ntt_) {
+    return absl::InvalidArgumentError("RnsPolynomial must be in NTT form");
+  }
   int num_moduli = coeff_vectors_.size();
   if (moduli.size() != num_moduli) {
     return absl::InvalidArgumentError(
         absl::StrCat("`moduli` must contain ", num_moduli, " RNS moduli."));
   }
-  if (!is_ntt_) {
-    return absl::InvalidArgumentError("RnsPolynomial must be in NTT form");
+  for (int i = 0; i < num_moduli; ++i) {
+    if (moduli[i] == nullptr || moduli[i]->NttParams() == nullptr) {
+      return absl::InvalidArgumentError(
+          "`moduli` must not contain null pointers.");
+    }
+    const NttParams* ntt_params_qi = moduli[i]->NttParams();
+    if (ntt_params_qi->number_coeffs != num_coeffs ||
+        ntt_params_qi->bitrevs.size() != static_cast<size_t>(num_coeffs)) {
+      return absl::InvalidArgumentError(
+          "`moduli` must match the polynomial degree.");
+    }
+    if (coeff_vectors_[i].size() != static_cast<size_t>(num_coeffs)) {
+      return absl::InternalError(
+          absl::StrFormat("coeff_vectors_[%d] has size %zu, expected %d.", i,
+                          coeff_vectors_[i].size(), num_coeffs));
+    }
   }
 
   // The NTT representation of the polynomial modulo prime modulus q_i consists
@@ -242,13 +260,18 @@ absl::StatusOr<RnsPolynomial<ModularInt>> RnsPolynomial<ModularInt>::Substitute(
     const NttParams* ntt_params_qi = moduli[i]->NttParams();
     for (int j = 0; j < num_coeffs; j++) {
       int coeff_index = ntt_params_qi->bitrevs[psi_power_index];
-      if (coeff_index >= num_coeffs) {
+      if (coeff_index < 0 || coeff_index >= num_coeffs) {
         return absl::InternalError(absl::StrFormat(
             "Index %d out-of-bounds in coeff_vectors_[%d] of size %d.",
             coeff_index, i, num_coeffs));
       }
-      subbed_coeff_vectors[i][ntt_params_qi->bitrevs[j]] =
-          coeff_vectors_[i][coeff_index];
+      int dst_index = ntt_params_qi->bitrevs[j];
+      if (dst_index < 0 || dst_index >= num_coeffs) {
+        return absl::InternalError(absl::StrFormat(
+            "Index %d out-of-bounds in subbed_coeff_vectors[%d] of size %d.",
+            dst_index, i, num_coeffs));
+      }
+      subbed_coeff_vectors[i][dst_index] = coeff_vectors_[i][coeff_index];
       // Note that (psi^j)^power = psi^{(j * power) % (2 * N).
       // So each time the index j increases by 1, psi_power_index increases by
       // power mod N.

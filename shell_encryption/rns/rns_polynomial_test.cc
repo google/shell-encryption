@@ -17,7 +17,9 @@
 
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -27,8 +29,10 @@
 #include "absl/random/random.h"
 #include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
+#include "shell_encryption/constants.h"
 #include "shell_encryption/integral_types.h"
 #include "shell_encryption/montgomery.h"
+#include "shell_encryption/ntt_parameters.h"
 #include "shell_encryption/polynomial.h"
 #include "shell_encryption/rns/crt_interpolation.h"
 #include "shell_encryption/rns/rns_context.h"
@@ -1083,6 +1087,190 @@ TYPED_TEST(RnsPolynomialTest, SubstituteFailsIfThisIsNotNttForm) {
   EXPECT_THAT(a_not_ntt.Substitute(1, this->moduli_),
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("RnsPolynomial must be in NTT form")));
+}
+
+TYPED_TEST(RnsPolynomialTest, SubstituteFailsIfModuliContainsNullPointer) {
+  ASSERT_OK_AND_ASSIGN(RnsPolynomial<TypeParam> a,
+                       RnsPolynomial<TypeParam>::CreateZero(
+                           this->rns_context_->LogN(), this->moduli_));
+
+  std::vector<const PrimeModulus<TypeParam>*> moduli_with_null = this->moduli_;
+  moduli_with_null[0] = nullptr;
+  EXPECT_THAT(a.Substitute(/*power=*/5, moduli_with_null),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("`moduli` must not contain null pointers")));
+
+  ASSERT_OK_AND_ASSIGN(auto mod_params_q0,
+                       TypeParam::Params::Create(this->moduli_[0]->Modulus()));
+  PrimeModulus<TypeParam> modulus_with_null_ntt{
+      .mod_params = std::move(mod_params_q0),
+      .ntt_params = nullptr,
+  };
+  std::vector<const PrimeModulus<TypeParam>*> moduli_with_null_ntt =
+      this->moduli_;
+  moduli_with_null_ntt[0] = &modulus_with_null_ntt;
+  EXPECT_THAT(a.Substitute(/*power=*/5, moduli_with_null_ntt),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("`moduli` must not contain null pointers")));
+}
+
+TYPED_TEST(RnsPolynomialTest, SubstituteFailsIfModuliDegreeMismatches) {
+  int log_n = this->rns_context_->LogN();
+  ASSERT_OK_AND_ASSIGN(
+      RnsPolynomial<TypeParam> a_larger,
+      RnsPolynomial<TypeParam>::CreateZero(log_n + 1, this->moduli_));
+  EXPECT_THAT(a_larger.Substitute(/*power=*/5, this->moduli_),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("`moduli` must match the polynomial degree")));
+
+  ASSERT_OK_AND_ASSIGN(
+      RnsPolynomial<TypeParam> a_smaller,
+      RnsPolynomial<TypeParam>::CreateZero(log_n - 1, this->moduli_));
+  EXPECT_THAT(a_smaller.Substitute(/*power=*/5, this->moduli_),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("`moduli` must match the polynomial degree")));
+}
+
+TYPED_TEST(RnsPolynomialTest, SubstituteFailsIfBitrevsSizeMismatches) {
+  int log_n = this->rns_context_->LogN();
+  int num_coeffs = 1 << log_n;
+  ASSERT_OK_AND_ASSIGN(
+      RnsPolynomial<TypeParam> a,
+      RnsPolynomial<TypeParam>::CreateZero(log_n, this->moduli_));
+
+  ASSERT_OK_AND_ASSIGN(auto mod_params_q0,
+                       TypeParam::Params::Create(this->moduli_[0]->Modulus()));
+  auto ntt_params_short_bitrevs = std::make_unique<NttParameters<TypeParam>>();
+  ntt_params_short_bitrevs->number_coeffs = num_coeffs;
+  ntt_params_short_bitrevs->bitrevs.resize(num_coeffs / 2, 0);
+  PrimeModulus<TypeParam> bad_modulus{
+      .mod_params = std::move(mod_params_q0),
+      .ntt_params = std::move(ntt_params_short_bitrevs),
+  };
+  std::vector<const PrimeModulus<TypeParam>*> moduli = this->moduli_;
+  moduli[0] = &bad_modulus;
+  EXPECT_THAT(a.Substitute(/*power=*/5, moduli),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("`moduli` must match the polynomial degree")));
+}
+
+TYPED_TEST(RnsPolynomialTest,
+           SubstituteFailsIfBitrevsContainsOutOfBoundsIndex) {
+  constexpr int k_power = 5;
+  constexpr int k_dst_index = 0;
+  constexpr int k_src_index = (k_power - 1) / 2;  // psi_power_index at j = 0.
+  int log_n = this->rns_context_->LogN();
+  int num_coeffs = 1 << log_n;
+  ASSERT_OK_AND_ASSIGN(
+      RnsPolynomial<TypeParam> a,
+      RnsPolynomial<TypeParam>::CreateZero(log_n, this->moduli_));
+
+  auto make_bad_modulus = [&](int bitrev_index, unsigned int bitrev_value)
+      -> absl::StatusOr<PrimeModulus<TypeParam>> {
+    RLWE_ASSIGN_OR_RETURN(
+        auto mod_params_q0,
+        TypeParam::Params::Create(this->moduli_[0]->Modulus()));
+    auto ntt_params = std::make_unique<NttParameters<TypeParam>>();
+    ntt_params->number_coeffs = num_coeffs;
+    ntt_params->bitrevs.assign(num_coeffs, 0);
+    ntt_params->bitrevs[bitrev_index] = bitrev_value;
+    return PrimeModulus<TypeParam>{
+        .mod_params = std::move(mod_params_q0),
+        .ntt_params = std::move(ntt_params),
+    };
+  };
+
+  std::vector<const PrimeModulus<TypeParam>*> moduli = this->moduli_;
+
+  // Out-of-bounds destination index (`dst_index == num_coeffs`) at j = 0 while
+  // `bitrevs[k_src_index]` remains in bounds.
+  ASSERT_OK_AND_ASSIGN(
+      PrimeModulus<TypeParam> destination_equal_num_coeffs,
+      make_bad_modulus(k_dst_index,
+                       static_cast<unsigned int>(num_coeffs)));
+  moduli[0] = &destination_equal_num_coeffs;
+  EXPECT_THAT(a.Substitute(k_power, moduli),
+              StatusIs(absl::StatusCode::kInternal,
+                       HasSubstr(absl::StrCat(
+                           "Index ", num_coeffs,
+                           " out-of-bounds in subbed_coeff_vectors"))));
+
+  // High-bit `unsigned int` destination index wraps to negative `int`.
+  ASSERT_OK_AND_ASSIGN(
+      PrimeModulus<TypeParam> destination_high_bit,
+      make_bad_modulus(k_dst_index,
+                       std::numeric_limits<unsigned int>::max()));
+  moduli[0] = &destination_high_bit;
+  EXPECT_THAT(a.Substitute(k_power, moduli),
+              StatusIs(absl::StatusCode::kInternal,
+                       HasSubstr("Index -1 out-of-bounds in "
+                                 "subbed_coeff_vectors")));
+
+  // Out-of-bounds source index (`coeff_index == num_coeffs`) at
+  // `psi_power_index`.
+  ASSERT_OK_AND_ASSIGN(
+      PrimeModulus<TypeParam> source_equal_num_coeffs,
+      make_bad_modulus(k_src_index, static_cast<unsigned int>(num_coeffs)));
+  moduli[0] = &source_equal_num_coeffs;
+  EXPECT_THAT(
+      a.Substitute(k_power, moduli),
+      StatusIs(absl::StatusCode::kInternal,
+               HasSubstr(absl::StrCat("Index ", num_coeffs,
+                                      " out-of-bounds in coeff_vectors_"))));
+
+  // High-bit `unsigned int` source index at `psi_power_index` wraps to
+  // negative `int`.
+  ASSERT_OK_AND_ASSIGN(
+      PrimeModulus<TypeParam> source_high_bit,
+      make_bad_modulus(k_src_index, std::numeric_limits<unsigned int>::max()));
+  moduli[0] = &source_high_bit;
+  EXPECT_THAT(
+      a.Substitute(k_power, moduli),
+      StatusIs(absl::StatusCode::kInternal,
+               HasSubstr("Index -1 out-of-bounds in coeff_vectors_")));
+}
+
+TYPED_TEST(RnsPolynomialTest, SubstituteFailsIfCoeffVectorSizeMismatches) {
+  int log_n = this->rns_context_->LogN();
+  int num_coeffs = 1 << log_n;
+
+  // Replace an existing coefficient vector with a shorter one.
+  ASSERT_OK_AND_ASSIGN(
+      RnsPolynomial<TypeParam> polynomial_with_shorter_coeff_vector,
+      RnsPolynomial<TypeParam>::CreateZero(log_n, this->moduli_));
+  Polynomial<TypeParam> shorter_sub_polynomial(
+      num_coeffs / 2, this->moduli_[0]->ModParams());
+  ASSERT_OK(polynomial_with_shorter_coeff_vector.ReplaceSubPolynomialAt(
+      0, shorter_sub_polynomial));
+  EXPECT_THAT(
+      polynomial_with_shorter_coeff_vector.Substitute(/*power=*/5,
+                                                        this->moduli_),
+      StatusIs(absl::StatusCode::kInternal,
+               HasSubstr(absl::StrCat("coeff_vectors_[0] has size ",
+                                      num_coeffs / 2, ", expected ",
+                                      num_coeffs))));
+
+  // Append an oversized coefficient vector so a non-zero modulus index fails.
+  std::vector<const PrimeModulus<TypeParam>*> aux_moduli =
+      this->rns_context_->AuxPrimeModuli();
+  ASSERT_FALSE(aux_moduli.empty());
+  ASSERT_OK_AND_ASSIGN(
+      RnsPolynomial<TypeParam> polynomial_with_oversized_coeff_vector,
+      RnsPolynomial<TypeParam>::CreateZero(log_n, this->moduli_));
+  polynomial_with_oversized_coeff_vector.AppendCoeffVector(
+      std::vector<TypeParam>(
+          num_coeffs * 2,
+          TypeParam::ImportZero(aux_moduli[0]->ModParams())));
+  std::vector<const PrimeModulus<TypeParam>*> extended_moduli = this->moduli_;
+  extended_moduli.push_back(aux_moduli[0]);
+  int appended_index = this->moduli_.size();
+  EXPECT_THAT(
+      polynomial_with_oversized_coeff_vector.Substitute(/*power=*/5,
+                                                       extended_moduli),
+      StatusIs(absl::StatusCode::kInternal,
+               HasSubstr(absl::StrCat("coeff_vectors_[", appended_index,
+                                      "] has size ", num_coeffs * 2,
+                                      ", expected ", num_coeffs))));
 }
 
 TYPED_TEST(RnsPolynomialTest, SubstituteIsCorrect) {
@@ -2558,6 +2746,129 @@ TYPED_TEST(RnsPolynomialTest, DeserializeFailsIfLogNIsNonPositive) {
   serialized.set_log_n(-1);
   EXPECT_THAT(RnsPolynomial<TypeParam>::Deserialize(serialized, this->moduli_),
               StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("log_n")));
+}
+
+TYPED_TEST(RnsPolynomialTest, DeserializeFailsIfLogNExceedsMax) {
+  ASSERT_OK_AND_ASSIGN(RnsPolynomial<TypeParam> a,
+                       RnsPolynomial<TypeParam>::CreateZero(
+                           this->rns_context_->LogN(), this->moduli_));
+  ASSERT_OK_AND_ASSIGN(SerializedRnsPolynomial serialized,
+                       a.Serialize(this->moduli_));
+
+  serialized.set_log_n(static_cast<int>(kMaxLogNumCoeffs) + 1);
+  EXPECT_THAT(RnsPolynomial<TypeParam>::Deserialize(serialized, this->moduli_),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("`log_n` must be")));
+
+  // Ensure values >= 32 do not trigger signed shift overflow or wrap around to
+  // match the context's `log_n`.
+  serialized.set_log_n(32 + this->rns_context_->LogN());
+  EXPECT_THAT(RnsPolynomial<TypeParam>::Deserialize(serialized, this->moduli_),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("`log_n` must be")));
+
+  serialized.set_log_n(std::numeric_limits<int>::max());
+  EXPECT_THAT(RnsPolynomial<TypeParam>::Deserialize(serialized, this->moduli_),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("`log_n` must be")));
+}
+
+TYPED_TEST(RnsPolynomialTest, DeserializeFailsIfModuliIsEmpty) {
+  ASSERT_OK_AND_ASSIGN(RnsPolynomial<TypeParam> a,
+                       RnsPolynomial<TypeParam>::CreateZero(
+                           this->rns_context_->LogN(), this->moduli_));
+  ASSERT_OK_AND_ASSIGN(SerializedRnsPolynomial serialized,
+                       a.Serialize(this->moduli_));
+  EXPECT_THAT(RnsPolynomial<TypeParam>::Deserialize(serialized, /*moduli=*/{}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("`moduli` must not be empty")));
+
+  serialized.clear_coeff_vectors();
+  EXPECT_THAT(RnsPolynomial<TypeParam>::Deserialize(serialized, /*moduli=*/{}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("`moduli` must not be empty")));
+}
+
+TYPED_TEST(RnsPolynomialTest, DeserializeFailsIfModuliContainsNullPointer) {
+  ASSERT_OK_AND_ASSIGN(RnsPolynomial<TypeParam> a,
+                       RnsPolynomial<TypeParam>::CreateZero(
+                           this->rns_context_->LogN(), this->moduli_));
+  ASSERT_OK_AND_ASSIGN(SerializedRnsPolynomial serialized,
+                       a.Serialize(this->moduli_));
+
+  std::vector<const PrimeModulus<TypeParam>*> moduli_with_null = this->moduli_;
+  moduli_with_null[0] = nullptr;
+  EXPECT_THAT(
+      RnsPolynomial<TypeParam>::Deserialize(serialized, moduli_with_null),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("`moduli` must not contain null pointers")));
+
+  auto ntt_params = std::make_unique<NttParameters<TypeParam>>();
+  ntt_params->number_coeffs = 1 << this->rns_context_->LogN();
+  PrimeModulus<TypeParam> modulus_with_null_mod{
+      .mod_params = nullptr,
+      .ntt_params = std::move(ntt_params),
+  };
+  std::vector<const PrimeModulus<TypeParam>*> moduli_with_null_mod =
+      this->moduli_;
+  moduli_with_null_mod[0] = &modulus_with_null_mod;
+  EXPECT_THAT(
+      RnsPolynomial<TypeParam>::Deserialize(serialized, moduli_with_null_mod),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("`moduli` must not contain null pointers")));
+
+  ASSERT_OK_AND_ASSIGN(auto mod_params_q0,
+                       TypeParam::Params::Create(this->moduli_[0]->Modulus()));
+  PrimeModulus<TypeParam> modulus_with_null_ntt{
+      .mod_params = std::move(mod_params_q0),
+      .ntt_params = nullptr,
+  };
+  std::vector<const PrimeModulus<TypeParam>*> moduli_with_null_ntt =
+      this->moduli_;
+  moduli_with_null_ntt[0] = &modulus_with_null_ntt;
+  EXPECT_THAT(
+      RnsPolynomial<TypeParam>::Deserialize(serialized, moduli_with_null_ntt),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("`moduli` must not contain null pointers")));
+}
+
+TYPED_TEST(RnsPolynomialTest, DeserializeFailsIfLogNDoesNotMatchContext) {
+  int log_n = this->rns_context_->LogN();
+  ASSERT_OK_AND_ASSIGN(
+      RnsPolynomial<TypeParam> a,
+      RnsPolynomial<TypeParam>::CreateZero(log_n, this->moduli_));
+  ASSERT_OK_AND_ASSIGN(SerializedRnsPolynomial serialized,
+                       a.Serialize(this->moduli_));
+
+  // Smaller `log_n` than the context.
+  SerializedRnsPolynomial serialized_smaller = serialized;
+  serialized_smaller.set_log_n(log_n - 1);
+  EXPECT_THAT(
+      RnsPolynomial<TypeParam>::Deserialize(serialized_smaller, this->moduli_),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("`log_n` of the serialized polynomial must match the "
+                         "RLWE context")));
+
+  // Larger `log_n` than the context (with buffers large enough to hold
+  // 2^larger_log_n coefficients).
+  for (int larger_log_n : {log_n + 1, static_cast<int>(kMaxLogNumCoeffs)}) {
+    SCOPED_TRACE(absl::StrCat("larger_log_n=", larger_log_n));
+    SerializedRnsPolynomial serialized_larger = serialized;
+    serialized_larger.set_log_n(larger_log_n);
+    for (int i = 0; i < serialized_larger.coeff_vectors_size(); ++i) {
+      size_t required_bytes = (static_cast<size_t>(1 << larger_log_n) *
+                                   this->moduli_[i]->ModParams()->log_modulus +
+                               7) /
+                              8;
+      serialized_larger.mutable_coeff_vectors(i)->resize(required_bytes, '\0');
+    }
+    EXPECT_THAT(
+        RnsPolynomial<TypeParam>::Deserialize(serialized_larger, this->moduli_),
+        StatusIs(
+            absl::StatusCode::kInvalidArgument,
+            HasSubstr("`log_n` of the serialized polynomial must match the "
+                      "RLWE context")));
+  }
 }
 
 TYPED_TEST(RnsPolynomialTest, DeserializeFailsIfIncorrectNumberOfCoeffVectors) {

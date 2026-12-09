@@ -21,6 +21,7 @@
 
 #include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
+#include "shell_encryption/constants.h"
 #include "shell_encryption/montgomery.h"
 #include "shell_encryption/ntt_parameters.h"
 #include "shell_encryption/polynomial.h"
@@ -103,12 +104,31 @@ class RnsPolynomial {
     if (log_n <= 0) {
       return absl::InvalidArgumentError("`log_n` must be positive.");
     }
+    if (log_n > static_cast<int>(kMaxLogNumCoeffs)) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("`log_n` must be at most ", kMaxLogNumCoeffs, "."));
+    }
+    if (moduli.empty()) {
+      return absl::InvalidArgumentError("`moduli` must not be empty.");
+    }
+    int num_coeffs = 1 << log_n;
+    for (auto const& modulus : moduli) {
+      if (modulus == nullptr || modulus->ModParams() == nullptr ||
+          modulus->NttParams() == nullptr) {
+        return absl::InvalidArgumentError(
+            "`moduli` must not contain null pointers.");
+      }
+      if (modulus->NttParams()->number_coeffs != num_coeffs) {
+        return absl::InvalidArgumentError(
+            "`log_n` of the serialized polynomial must match the RLWE "
+            "context.");
+      }
+    }
     int num_coeff_vectors = serialized.coeff_vectors_size();
     if (num_coeff_vectors != moduli.size()) {
       return absl::InvalidArgumentError(absl::StrCat(
           "Number of serialized coefficient vectors must be ", moduli.size()));
     }
-    int num_coeffs = 1 << log_n;
     std::vector<std::vector<ModularInt>> coeff_vectors;
     coeff_vectors.reserve(num_coeff_vectors);
     for (int i = 0; i < num_coeff_vectors; ++i) {
