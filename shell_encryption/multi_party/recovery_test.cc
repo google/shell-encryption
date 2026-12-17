@@ -23,6 +23,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/log/check.h"
+#include "absl/numeric/int128.h"
 #include "absl/status/status.h"
 #include "shell_encryption/multi_party/public_key.h"
 #include "shell_encryption/multi_party/public_key_share.h"
@@ -164,8 +165,10 @@ TYPED_TEST(RecoverTest, RecoverSucceeds) {
   // Let all secret key share holders do partial decryption.
   ASSERT_OK_AND_ASSIGN(auto component_b, ciphertext.Component(0));
   ASSERT_OK_AND_ASSIGN(auto component_a, ciphertext.Component(1));
+  // Use a 128-bit sampler so flooding parameters wider than a single RNS limb
+  // (such as `s_flood = 1.0e+10` for 32-bit limbs) stay within range.
   ASSERT_OK_AND_ASSIGN(auto dg_sampler,
-                       DiscreteGaussianSampler<Integer>::Create(kSBase));
+                       DiscreteGaussianSampler<absl::uint128>::Create(kSBase));
   double s_flood = this->params_->s_flood;
   std::vector<RnsPolynomial<TypeParam>> partial_decryptions;
   partial_decryptions.reserve(kNumParties);

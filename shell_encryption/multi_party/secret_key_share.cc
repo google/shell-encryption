@@ -29,7 +29,6 @@
 #include "shell_encryption/rns/rns_context.h"
 #include "shell_encryption/rns/rns_modulus.h"
 #include "shell_encryption/rns/rns_polynomial.h"
-#include "shell_encryption/sampler/discrete_gaussian.h"
 #include "shell_encryption/status_macros.h"
 
 namespace rlwe {
@@ -56,28 +55,17 @@ absl::StatusOr<SecretKeyShare<ModularInt>> SecretKeyShare<ModularInt>::Sample(
 
 template <typename ModularInt>
 absl::StatusOr<RnsPolynomial<ModularInt>>
-SecretKeyShare<ModularInt>::PartialDecrypt(
-    const RnsPolynomial<ModularInt>& ciphertext_component_a, double s_flood,
-    const DiscreteGaussianSampler<Integer>* dg_sampler, SecurePrng* prng,
+SecretKeyShare<ModularInt>::PartialDecryptWithNoise(
+    const RnsPolynomial<ModularInt>& ciphertext_component_a,
+    RnsPolynomial<ModularInt> noise_flood,
     RnsPolynomial<ModularInt>* error_flood,
     RnsPolynomial<ModularInt>* wrap_around) const {
-  if (dg_sampler == nullptr) {
-    return absl::InvalidArgumentError("`dg_sampler` must not be null.");
-  }
-  if (prng == nullptr) {
-    return absl::InvalidArgumentError("`prng` must not be null.");
-  }
-
-  // Sample e_flood.
-  RLWE_ASSIGN_OR_RETURN(RnsPolynomial<ModularInt> d,
-                        SampleDiscreteGaussian<ModularInt>(
-                            LogN(), s_flood, moduli_, dg_sampler, prng));
   if (error_flood != nullptr) {
-    *error_flood = d;
+    *error_flood = noise_flood;
   }
 
-  if (!d.IsNttForm()) {
-    RLWE_RETURN_IF_ERROR(d.ConvertToNttForm(moduli_));
+  if (!noise_flood.IsNttForm()) {
+    RLWE_RETURN_IF_ERROR(noise_flood.ConvertToNttForm(moduli_));
   }
 
   RnsPolynomial<ModularInt> c1 = ciphertext_component_a;
@@ -89,7 +77,7 @@ SecretKeyShare<ModularInt>::PartialDecrypt(
   RLWE_ASSIGN_OR_RETURN(RnsPolynomial<ModularInt> c1s, c1.Mul(key_, moduli_));
 
   // d = c1 * s + e_flood.
-  RLWE_RETURN_IF_ERROR(d.AddInPlace(c1s, moduli_));
+  RLWE_RETURN_IF_ERROR(noise_flood.AddInPlace(c1s, moduli_));
 
   // Optionally save wraparound such that
   // d = c1 * s + e_flood + wraparound * (X^N + 1) over Z_Q[X].
@@ -99,7 +87,7 @@ SecretKeyShare<ModularInt>::PartialDecrypt(
         rlwe_internal::QuotientOf(c1, key_, c1s, absl::MakeSpan(moduli_)));
   }
 
-  return d;
+  return noise_flood;
 }
 
 template class SecretKeyShare<MontgomeryInt<Uint32>>;

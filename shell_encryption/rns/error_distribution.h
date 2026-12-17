@@ -16,6 +16,8 @@
 #ifndef RLWE_RNS_ERROR_DISTRIBUTION_H_
 #define RLWE_RNS_ERROR_DISTRIBUTION_H_
 
+#include <cstddef>
+#include <type_traits>
 #include <vector>
 
 #include "absl/status/status.h"
@@ -88,14 +90,19 @@ absl::StatusOr<RnsPolynomial<ModularInt>> SampleUniformTernary(
 // with Gaussian parameter `s`. That is, each coefficient c has probability
 // proportional to exp(-c^2 / (2 * s^2)).
 // Note that coefficients are represented modulo Q as given in `moduli`, where
-// negative c's are represented as Q - abs(c).
-template <typename ModularInt>
+// negative c's are represented as Q - abs(c). `SamplerInteger` can be wider
+// than `ModularInt::Int` when `s` exceeds the representable range of a single
+// RNS limb.
+template <typename ModularInt, typename SamplerInteger>
 absl::StatusOr<RnsPolynomial<ModularInt>> SampleDiscreteGaussian(
     int log_n, double s,
     absl::Span<const PrimeModulus<ModularInt>* const> moduli,
-    const DiscreteGaussianSampler<typename ModularInt::Int>* dg_sampler,
+    const DiscreteGaussianSampler<SamplerInteger>* dg_sampler,
     SecurePrng* prng) {
   using Integer = typename ModularInt::Int;
+  using CommonInteger =
+      std::conditional_t<(sizeof(SamplerInteger) >= sizeof(Integer)),
+                         SamplerInteger, Integer>;
   if (log_n <= 0) {
     return absl::InvalidArgumentError("`log_n` must be positive.");
   }
@@ -116,15 +123,19 @@ absl::StatusOr<RnsPolynomial<ModularInt>> SampleDiscreteGaussian(
     coeff_vectors[j].reserve(num_coeffs);
   }
   for (int i = 0; i < num_coeffs; ++i) {
-    RLWE_ASSIGN_OR_RETURN(Integer coeff, dg_sampler->SampleWithIterations(
-                                             s, num_iterations, *prng));
+    RLWE_ASSIGN_OR_RETURN(
+        SamplerInteger coeff,
+        dg_sampler->SampleWithIterations(s, num_iterations, *prng));
     bool is_negative =
-        coeff > DiscreteGaussianSampler<Integer>::kNegativeThreshold;
+        coeff > DiscreteGaussianSampler<SamplerInteger>::kNegativeThreshold;
+    CommonInteger abs_coeff =
+        is_negative ? static_cast<SamplerInteger>(-coeff) : coeff;
 
     for (int j = 0; j < num_moduli; ++j) {
-      auto qj = moduli[j]->Modulus();
-      Integer coeff_mod_qj =
-          is_negative ? qj - (static_cast<Integer>(-coeff) % qj) : coeff;
+      Integer qj = moduli[j]->Modulus();
+      Integer rem =
+          static_cast<Integer>(abs_coeff % static_cast<CommonInteger>(qj));
+      Integer coeff_mod_qj = is_negative ? (rem == 0 ? 0 : qj - rem) : rem;
       RLWE_ASSIGN_OR_RETURN(
           ModularInt coeff_qj,
           ModularInt::ImportInt(coeff_mod_qj, moduli[j]->ModParams()));
@@ -135,14 +146,29 @@ absl::StatusOr<RnsPolynomial<ModularInt>> SampleDiscreteGaussian(
                                            /*is_ntt=*/false);
 }
 
-// Samples a RNS polynomial with independent discrete Gaussian coefficients,
-// sampled from the base Gaussian distribution defined in `dg_sampler`.
 template <typename ModularInt>
 absl::StatusOr<RnsPolynomial<ModularInt>> SampleDiscreteGaussian(
+    int log_n, double s,
+    absl::Span<const PrimeModulus<ModularInt>* const> moduli, std::nullptr_t,
+    SecurePrng* prng) {
+  return SampleDiscreteGaussian<ModularInt, typename ModularInt::Int>(
+      log_n, s, moduli,
+      static_cast<const DiscreteGaussianSampler<typename ModularInt::Int>*>(
+          nullptr),
+      prng);
+}
+
+// Samples a RNS polynomial with independent discrete Gaussian coefficients,
+// sampled from the base Gaussian distribution defined in `dg_sampler`.
+template <typename ModularInt, typename SamplerInteger>
+absl::StatusOr<RnsPolynomial<ModularInt>> SampleDiscreteGaussian(
     int log_n, absl::Span<const PrimeModulus<ModularInt>* const> moduli,
-    const DiscreteGaussianSampler<typename ModularInt::Int>* dg_sampler,
+    const DiscreteGaussianSampler<SamplerInteger>* dg_sampler,
     SecurePrng* prng) {
   using Integer = typename ModularInt::Int;
+  using CommonInteger =
+      std::conditional_t<(sizeof(SamplerInteger) >= sizeof(Integer)),
+                         SamplerInteger, Integer>;
   if (log_n <= 0) {
     return absl::InvalidArgumentError("`log_n` must be positive.");
   }
@@ -160,14 +186,17 @@ absl::StatusOr<RnsPolynomial<ModularInt>> SampleDiscreteGaussian(
     coeff_vectors[j].reserve(num_coeffs);
   }
   for (int i = 0; i < num_coeffs; ++i) {
-    RLWE_ASSIGN_OR_RETURN(Integer coeff, dg_sampler->Sample(*prng));
+    RLWE_ASSIGN_OR_RETURN(SamplerInteger coeff, dg_sampler->Sample(*prng));
     bool is_negative =
-        coeff > DiscreteGaussianSampler<Integer>::kNegativeThreshold;
+        coeff > DiscreteGaussianSampler<SamplerInteger>::kNegativeThreshold;
+    CommonInteger abs_coeff =
+        is_negative ? static_cast<SamplerInteger>(-coeff) : coeff;
 
     for (int j = 0; j < num_moduli; ++j) {
-      auto qj = moduli[j]->Modulus();
-      Integer coeff_mod_qj =
-          is_negative ? qj - (static_cast<Integer>(-coeff) % qj) : coeff;
+      Integer qj = moduli[j]->Modulus();
+      Integer rem =
+          static_cast<Integer>(abs_coeff % static_cast<CommonInteger>(qj));
+      Integer coeff_mod_qj = is_negative ? (rem == 0 ? 0 : qj - rem) : rem;
       RLWE_ASSIGN_OR_RETURN(
           ModularInt coeff_qj,
           ModularInt::ImportInt(coeff_mod_qj, moduli[j]->ModParams()));
@@ -176,6 +205,17 @@ absl::StatusOr<RnsPolynomial<ModularInt>> SampleDiscreteGaussian(
   }
   return RnsPolynomial<ModularInt>::Create(std::move(coeff_vectors),
                                            /*is_ntt=*/false);
+}
+
+template <typename ModularInt>
+absl::StatusOr<RnsPolynomial<ModularInt>> SampleDiscreteGaussian(
+    int log_n, absl::Span<const PrimeModulus<ModularInt>* const> moduli,
+    std::nullptr_t, SecurePrng* prng) {
+  return SampleDiscreteGaussian<ModularInt, typename ModularInt::Int>(
+      log_n, moduli,
+      static_cast<const DiscreteGaussianSampler<typename ModularInt::Int>*>(
+          nullptr),
+      prng);
 }
 
 }  // namespace rlwe

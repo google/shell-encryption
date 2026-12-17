@@ -116,6 +116,7 @@ cc_test(
         "//shell_encryption/testing:testing_prng",
         "@com_github_google_googletest//:gtest_main",
         "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/numeric:int128",
         "@com_google_absl//absl/status",
     ],
 )
@@ -263,6 +264,7 @@ cc_test(
         "//shell_encryption/testing:testing_prng",
         "@com_github_google_googletest//:gtest_main",
         "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/numeric:int128",
         "@com_google_absl//absl/status",
     ],
 )
