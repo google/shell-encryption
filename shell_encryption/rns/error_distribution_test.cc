@@ -16,6 +16,7 @@
 #include "shell_encryption/rns/error_distribution.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
@@ -25,9 +26,14 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/log/check.h"
+#include "absl/numeric/int128.h"
 #include "absl/status/status.h"
 #include "absl/strings/string_view.h"
+#include "shell_encryption/int256.h"
+#include "shell_encryption/integral_types.h"
+#include "shell_encryption/montgomery.h"
 #include "shell_encryption/prng/single_thread_hkdf_prng.h"
+#include "shell_encryption/rns/crt_interpolation.h"
 #include "shell_encryption/rns/rns_context.h"
 #include "shell_encryption/rns/rns_modulus.h"
 #include "shell_encryption/rns/rns_polynomial.h"
@@ -349,6 +355,136 @@ TYPED_TEST(ErrorDistributionTest,
   EXPECT_LT(*e_coeff_max, coeff_max_bound);
   EXPECT_GT(*e_coeff_min, -coeff_max_bound);
   EXPECT_LT(*e_coeff_min, 0);
+}
+
+TEST(ErrorDistributionWideSamplerTest,
+     SampleDiscreteGaussianWithUint128SamplerAndUint64Limbs) {
+  using ModularInt = MontgomeryInt<Uint64>;
+  constexpr int kLogN = 12;
+  constexpr Uint64 kPlaintextModulus = 262145ULL;
+  const std::vector<Uint64> kModuli = {281474976546817ULL, 281474975662081ULL};
+  constexpr double kWideS = 4.81659e+19;
+
+  ASSERT_OK_AND_ASSIGN(
+      auto rns_context,
+      RnsContext<ModularInt>::CreateForBfv(kLogN, kModuli, /*ps=*/{},
+                                           kPlaintextModulus));
+  std::vector<const PrimeModulus<ModularInt>*> moduli =
+      rns_context.MainPrimeModuli();
+  ASSERT_OK_AND_ASSIGN(auto prng,
+                       Prng::Create(kPrngSeed.substr(0, Prng::SeedLength())));
+
+  // Sampling with a 64-bit sampler rejects a parameter wider than 64 bits.
+  ASSERT_OK_AND_ASSIGN(auto dg_sampler64,
+                       DiscreteGaussianSampler<Uint64>::Create(kBaseGaussianS));
+  EXPECT_THAT(SampleDiscreteGaussian<ModularInt>(
+                  kLogN, kWideS, moduli, dg_sampler64.get(), prng.get()),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("exceeds the representable range")));
+
+  // Sampling with a 128-bit sampler into 64-bit RNS limbs succeeds and matches
+  // the target distribution after CRT reconstruction.
+  ASSERT_OK_AND_ASSIGN(
+      auto dg_sampler128,
+      DiscreteGaussianSampler<absl::uint128>::Create(kBaseGaussianS));
+  ASSERT_OK_AND_ASSIGN(
+      RnsPolynomial<ModularInt> e,
+      SampleDiscreteGaussian<ModularInt>(kLogN, kWideS, moduli,
+                                         dg_sampler128.get(), prng.get()));
+  ASSERT_EQ(e.NumModuli(), moduli.size());
+  ASSERT_EQ(e.NumCoeffs(), 1 << kLogN);
+
+  std::vector<uint256> modulus_hats =
+      RnsModulusComplements<ModularInt, uint256>(moduli);
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<ModularInt> modulus_hat_invs,
+      rns_context.MainPrimeModulusCrtFactors(moduli.size() - 1));
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<uint256> coeffs_q,
+      (CrtInterpolation<ModularInt, uint256>(e.Coeffs(), moduli, modulus_hats,
+                                             modulus_hat_invs)));
+
+  uint256 q = uint256(kModuli[0]) * uint256(kModuli[1]);
+  uint256 q_half = q >> 1;
+
+  double sum = 0.0;
+  double sum_sq = 0.0;
+  double max_abs = 0.0;
+  const double expected_bound =
+      DiscreteGaussianSampler<absl::uint128>::kTailBoundMultiplier * kWideS;
+  for (const uint256& coeff : coeffs_q) {
+    double signed_val = 0.0;
+    if (coeff > q_half) {
+      signed_val = -static_cast<double>(static_cast<absl::uint128>(q - coeff));
+    } else {
+      signed_val = static_cast<double>(static_cast<absl::uint128>(coeff));
+    }
+    double abs_val = std::abs(signed_val);
+    EXPECT_LT(abs_val, expected_bound);
+    if (abs_val > max_abs) {
+      max_abs = abs_val;
+    }
+    sum += signed_val;
+    sum_sq += signed_val * signed_val;
+  }
+
+  const int num_coeffs = 1 << kLogN;
+  double mean = sum / num_coeffs;
+  double variance = sum_sq / num_coeffs - mean * mean;
+  double std_dev = std::sqrt(variance);
+
+  EXPECT_GT(max_abs, std::exp2(63));
+  EXPECT_LT(std::abs(mean), 0.15 * kWideS);
+  EXPECT_GT(std_dev, 0.85 * kWideS);
+  EXPECT_LT(std_dev, 1.15 * kWideS);
+}
+
+TEST(ErrorDistributionWideSamplerTest,
+     SampleDiscreteGaussianBaseWithUint128SamplerAndUint64Limbs) {
+  using ModularInt = MontgomeryInt<Uint64>;
+  constexpr int kLogN = 10;
+  constexpr Uint64 kPlaintextModulus = 262145ULL;
+  const std::vector<Uint64> kModuli = {281474976546817ULL, 281474975662081ULL};
+
+  ASSERT_OK_AND_ASSIGN(
+      auto rns_context,
+      RnsContext<ModularInt>::CreateForBfv(kLogN, kModuli, /*ps=*/{},
+                                           kPlaintextModulus));
+  std::vector<const PrimeModulus<ModularInt>*> moduli =
+      rns_context.MainPrimeModuli();
+  ASSERT_OK_AND_ASSIGN(auto prng,
+                       Prng::Create(kPrngSeed.substr(0, Prng::SeedLength())));
+  ASSERT_OK_AND_ASSIGN(
+      auto dg_sampler128,
+      DiscreteGaussianSampler<absl::uint128>::Create(kBaseGaussianS));
+
+  ASSERT_OK_AND_ASSIGN(RnsPolynomial<ModularInt> e,
+                       SampleDiscreteGaussian<ModularInt>(
+                           kLogN, moduli, dg_sampler128.get(), prng.get()));
+  ASSERT_EQ(e.NumModuli(), moduli.size());
+  ASSERT_EQ(e.NumCoeffs(), 1 << kLogN);
+
+  const Uint64 q0 = moduli[0]->Modulus();
+  const Uint64 q1 = moduli[1]->Modulus();
+  const Uint64 bound = static_cast<Uint64>(
+      DiscreteGaussianSampler<absl::uint128>::kTailBoundMultiplier *
+      kBaseGaussianS);
+  bool saw_positive = false;
+  bool saw_negative = false;
+  for (int i = 0; i < (1 << kLogN); ++i) {
+    Uint64 c0 = e.Coeffs()[0][i].ExportInt(moduli[0]->ModParams());
+    Uint64 c1 = e.Coeffs()[1][i].ExportInt(moduli[1]->ModParams());
+    int64_t s0 = c0 > (q0 >> 1) ? -static_cast<int64_t>(q0 - c0)
+                                : static_cast<int64_t>(c0);
+    int64_t s1 = c1 > (q1 >> 1) ? -static_cast<int64_t>(q1 - c1)
+                                : static_cast<int64_t>(c1);
+    EXPECT_EQ(s0, s1);
+    EXPECT_LT(std::abs(s0), static_cast<int64_t>(bound));
+    if (s0 > 0) saw_positive = true;
+    if (s0 < 0) saw_negative = true;
+  }
+  EXPECT_TRUE(saw_positive);
+  EXPECT_TRUE(saw_negative);
 }
 
 }  // namespace
