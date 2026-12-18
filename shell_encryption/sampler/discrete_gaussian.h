@@ -18,7 +18,6 @@
 
 #include <limits>
 #include <memory>
-#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -118,11 +117,6 @@ class DiscreteGaussianSampler {
  private:
   explicit DiscreteGaussianSampler(double s_base, std::vector<Uint64> cdt)
       : s_base_(s_base), cdt_(std::move(cdt)) {}
-
-  // Returns a sample from running i iterations of the arbitrary deviation
-  // discrete Gaussian sampling algorithm SampleI.
-  absl::StatusOr<std::pair<Integer, double>> SampleIIterative(SecurePrng& prng,
-                                                              int i) const;
 
   double s_base_;
 

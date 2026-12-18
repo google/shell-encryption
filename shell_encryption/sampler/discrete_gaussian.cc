@@ -16,10 +16,11 @@
 #include "shell_encryption/sampler/discrete_gaussian.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <memory>
-#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -37,6 +38,7 @@ namespace rlwe {
 namespace {
 
 constexpr int kPrecision = 8 * sizeof(Uint64) - 1;
+constexpr int kMaxIterations = 30;
 
 // Returns the index in a monotonically increasing vector `cdt` such that
 // cdt[index - 1] < u <= cdt[index].
@@ -49,33 +51,189 @@ inline size_t FindInCdt(const std::vector<Uint64>& cdt, Uint64 u) {
   return index;
 }
 
+// Returns true if `value` is non-finite or exceeds `kNegativeThreshold` for
+// `Integer`.
+template <typename Integer>
+bool ExceedsRepresentableRange(double value) {
+  if (!std::isfinite(value)) {
+    return true;
+  }
+  constexpr double kLimit =
+      static_cast<double>(DiscreteGaussianSampler<Integer>::kNegativeThreshold);
+  // For integer types where kNegativeThreshold = 2^(W-1) - 1 exceeds double
+  // mantissa precision, static_cast<double>(kNegativeThreshold) rounds up to
+  // 2^(W-1), so any double >= kLimit exceeds kNegativeThreshold.
+  if constexpr (sizeof(Integer) * 8 - 1 >
+                std::numeric_limits<double>::digits) {
+    return value >= kLimit;
+  } else {
+    return value > kLimit;
+  }
+}
+
+// Advances the convolution standard deviation one iteration using Lemma 5.1 of
+// https://eprint.iacr.org/2017/259, returning {s_next, z}.
+std::pair<double, double> AdvanceIterationSigma(double s_curr,
+                                                double smoothing_parameter) {
+  double z = std::floor(s_curr / (std::sqrt(2) * smoothing_parameter));
+  double v = std::max(z - 1.0, 1.0);
+  return {s_curr * std::hypot(z, v), z};
+}
+
+template <typename Integer>
+struct IterationParams {
+  double s_i;
+  std::array<Integer, kMaxIterations> multipliers;
+};
+
+// Validates `num_iterations` (>= 0) iterations of Lemma 5.1 convolution
+// starting from `s_base`, returning `s_{num_iterations}` and the per-level
+// multipliers if all intermediate standard deviations fit within `Integer`.
+template <typename Integer>
+absl::StatusOr<IterationParams<Integer>> ValidateAndComputeIterationParams(
+    double s_base, int num_iterations) {
+  if (num_iterations >= kMaxIterations) {
+    return absl::InvalidArgumentError(
+        "`i` exceeds the maximum supported iteration count.");
+  }
+  IterationParams<Integer> params{};
+  double s_curr = s_base;
+  for (int lvl = 0; lvl < num_iterations; ++lvl) {
+    auto [next_s, z] = AdvanceIterationSigma(
+        s_curr, DiscreteGaussianSampler<Integer>::kSmoothingParameter);
+    if (next_s <= s_curr) {
+      return absl::InvalidArgumentError(
+          "`s_base` is too small for generic convolution sampling.");
+    }
+    s_curr = next_s;
+    if (ExceedsRepresentableRange<Integer>(
+            DiscreteGaussianSampler<Integer>::kTailBoundMultiplier * s_curr)) {
+      return absl::InvalidArgumentError(
+          "`i` exceeds the representable range for the integer type.");
+    }
+    params.multipliers[lvl] = static_cast<Integer>(z);
+  }
+  params.s_i = s_curr;
+  return params;
+}
+
+// Computes and validates the final convolution multiplier `z` and post-ceiling
+// standard deviation for target `s` given iteration standard deviation `s_i`
+// (where `s_i >= sqrt(2) * kSmoothingParameter > 1`).
+template <typename Integer>
+absl::StatusOr<double> ComputeFinalMultiplier(double s, double s_i) {
+  double s_next =
+      AdvanceIterationSigma(
+          s_i, DiscreteGaussianSampler<Integer>::kSmoothingParameter)
+          .first;
+  if (s_next <= s_i) {
+    return absl::InvalidArgumentError(
+        "`s_base` is too small for generic convolution sampling.");
+  }
+  double t = s / s_i;
+  if (t < 1.0) {
+    return absl::InvalidArgumentError(
+        "`num_iterations` is too large for the given `s`.");
+  }
+  if (s >= s_next) {
+    return absl::InvalidArgumentError(
+        "`num_iterations` is too small for the given `s`.");
+  }
+  double z = std::ceil((std::sqrt(2 * t * t - 1) + 1) / 2);
+  double s_actual = s_i * std::hypot(z, z - 1.0);
+  if (ExceedsRepresentableRange<Integer>(
+          DiscreteGaussianSampler<Integer>::kTailBoundMultiplier * s_actual)) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "`s` exceeds the representable range for the integer type: ", s));
+  }
+  return z;
+}
+
+// Iterative implementation of SampleI of https://eprint.iacr.org/2017/259,
+// returning a sample from the discrete Gaussian over integers with center 0
+// and standard deviation `s_{num_iterations}`, using precomputed per-level
+// multipliers validated by `ValidateAndComputeIterationParams`.
+template <typename Integer>
+absl::StatusOr<Integer> SampleIIterative(
+    const DiscreteGaussianSampler<Integer>& sampler, SecurePrng& prng,
+    const std::array<Integer, kMaxIterations>& multipliers,
+    int num_iterations) {
+  // Base case: sample from the base distribution.
+  // NOMUTANTS: Fast path avoiding a 1-element vector allocation; produces the
+  // same result as the general loop for num_iterations == 0.
+  if (num_iterations == 0) {
+    return sampler.Sample(prng);
+  }
+
+  int num_samples = 1 << num_iterations;
+  std::vector<Integer> samples;
+  samples.reserve(num_samples);
+  for (int j = 0; j < num_samples; ++j) {
+    RLWE_ASSIGN_OR_RETURN(Integer sample, sampler.Sample(prng));
+    samples.push_back(sample);
+  }
+
+  constexpr Integer kOne = 1;
+  for (int lvl = 0; lvl < num_iterations; ++lvl) {
+    // `w` is already cast to `Integer` so `w` and `v` stay coprime even when
+    // `z >= 2^53` (where IEEE-754 double `z - 1 == z`).
+    Integer w = multipliers[lvl];
+    Integer v = w > kOne ? w - kOne : kOne;
+
+    // samples[k * gap] stores the samples in the previous iteration, which
+    // are used to update the current iteration stored in samples[2 * k * gap].
+    int gap = 1 << lvl;
+    for (int j = 0; j < num_samples; j += 2 * gap) {
+      Integer x1 = samples[j];
+      Integer x2 = samples[j + gap];
+      Integer y1 = w * x1;
+      Integer y2 = v * x2;
+      samples[j] = y1 + y2;
+    }
+  }
+  // The root of the recursion tree has the desired sample.
+  return samples[0];
+}
+
 }  // namespace
 
 template <typename Integer>
 absl::StatusOr<std::unique_ptr<DiscreteGaussianSampler<Integer>>>
 DiscreteGaussianSampler<Integer>::Create(double s) {
-  // Approximate sum(exp(-x^2 / (2 * s^2)), for x over the integers).
-  double mass = sqrt(2 * M_PI) * s;
+  if (!std::isfinite(s) || s <= 0) {
+    return absl::InvalidArgumentError("`s` must be positive and finite.");
+  }
+  double cut_off_bound_double = kTailBoundMultiplier * std::ceil(s);
+  if (ExceedsRepresentableRange<Integer>(cut_off_bound_double) ||
+      cut_off_bound_double >
+          static_cast<double>(std::numeric_limits<int>::max() / 2)) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "`s` exceeds the representable range for the integer type: ", s));
+  }
 
   // Initialize the CDF table for the base sampler. We cut off the base
   // distribution at the following `bound` as the probability mass beyond it is
-  // negligible.
-  int cut_off_bound = kTailBoundMultiplier * std::ceil(s);
+  // negligible, and normalize by the exact discrete sum over the support so
+  // small `s` never overflows `Uint64` or truncates positive outcomes.
+  int cut_off_bound = static_cast<int>(cut_off_bound_double);
   std::vector<double> cdf;
   cdf.reserve(2 * cut_off_bound + 1);
   for (int x = -cut_off_bound; x <= cut_off_bound; ++x) {
     double y = static_cast<double>(x) / s;
-    double p = std::exp(-(y * y) / 2);  // Gaussian function at x.
-    cdf.push_back(p / mass);
+    cdf.push_back(std::exp(-(y * y) / 2));  // Gaussian weight at x.
   }
   for (int i = 0; i < 2 * cut_off_bound; ++i) {
     cdf[i + 1] += cdf[i];
   }
-  // Scale up the CDF values by 2^kPrecision and store the integer values.
+  // Scale up the normalized CDF values by 2^kPrecision and store the integer
+  // values. Since `0 <= p <= total_mass` and `kPrecision == 63`, each scaled
+  // value lies in `[0, 2^63]` and converts to `Uint64` without overflow.
+  const double total_mass = cdf.back();
+  const double scale = std::exp2(kPrecision);
   std::vector<Uint64> cdt;
   cdt.reserve(cdf.size());
-  for (auto const& p : cdf) {
-    cdt.push_back(static_cast<Uint64>(p * std::exp2(kPrecision)));
+  for (double p : cdf) {
+    cdt.push_back(static_cast<Uint64>((p / total_mass) * scale));
   }
   return absl::WrapUnique(
       new DiscreteGaussianSampler<Integer>(s, std::move(cdt)));
@@ -100,29 +258,41 @@ absl::StatusOr<Integer> DiscreteGaussianSampler<Integer>::SampleWithIterations(
     return absl::InvalidArgumentError(
         absl::StrCat("`s` must be at least the base s parameter ", s_base_));
   }
+  if (ExceedsRepresentableRange<Integer>(kTailBoundMultiplier * s)) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "`s` exceeds the representable range for the integer type: ", s));
+  }
   if (num_iterations < 0) {
     return absl::InvalidArgumentError("`num_iterations` must be non-negative.");
   }
 
-  // Use the base sampler if `num_iterations` == 0.
-  if (num_iterations == 0) {
+  // Use the base sampler directly only when sampling at exact base width `s`.
+  if (num_iterations == 0 && s == s_base_) {
     return Sample(prng);
   }
 
+  // Validate iteration parameters, precompute per-level multipliers, and check
+  // post-ceiling output width before allocating or drawing from `prng`.
+  RLWE_ASSIGN_OR_RETURN(
+      IterationParams<Integer> params,
+      ValidateAndComputeIterationParams<Integer>(s_base_, num_iterations));
+  RLWE_ASSIGN_OR_RETURN(double z,
+                        ComputeFinalMultiplier<Integer>(s, params.s_i));
+
   // Implements the arbitrary standard deviation discrete Gaussian sampling in
   // Algorithm 2 of https://eprint.iacr.org/2017/259. `num_iterations` is the
-  // largest "i" such that s_i < s, where s_i is defined in Lemma 5.1.
-  Integer x1, x2;
-  double s_i;
-  RLWE_ASSIGN_OR_RETURN(std::tie(x1, s_i),
-                        SampleIIterative(prng, num_iterations));
-  RLWE_ASSIGN_OR_RETURN(std::tie(x2, s_i),
-                        SampleIIterative(prng, num_iterations));
-  // We have t > 1 and z > 1 as s > s_i by assumption.
-  double t = s / s_i;
-  double z = std::ceil((std::sqrt(2 * t * t - 1) + 1) / 2);
-  Integer y1 = static_cast<Integer>(z) * x1;
-  Integer y2 = static_cast<Integer>(z - 1) * x2;
+  // largest "i" such that s_i <= s, where s_i is defined in Lemma 5.1.
+  RLWE_ASSIGN_OR_RETURN(
+      Integer x1,
+      SampleIIterative(*this, prng, params.multipliers, num_iterations));
+  RLWE_ASSIGN_OR_RETURN(
+      Integer x2,
+      SampleIIterative(*this, prng, params.multipliers, num_iterations));
+  // Cast `z` to `Integer` before subtracting 1 so `w` and `w - 1` stay coprime
+  // even when `z >= 2^53` (where IEEE-754 double `z - 1 == z`).
+  Integer w = static_cast<Integer>(z);
+  Integer y1 = w * x1;
+  Integer y2 = (w - static_cast<Integer>(1)) * x2;
   Integer sample = y1 + y2;
   return sample;
 }
@@ -147,76 +317,33 @@ absl::StatusOr<int> DiscreteGaussianSampler<Integer>::NumIterations(
     return absl::InvalidArgumentError(
         absl::StrCat("`s` must be at least the base s parameter ", s_base_));
   }
+  if (ExceedsRepresentableRange<Integer>(kTailBoundMultiplier * s)) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "`s` exceeds the representable range for the integer type: ", s));
+  }
+  if (s == s_base_) {
+    return 0;
+  }
 
-  // Find the largest i such that s_i < s, where
-  // z_i = floor(s_{i-1} / sqrt(2) * kSmoothParameter),
+  // Find the largest i such that s_i <= s, where
+  // z_i = floor(s_{i-1} / (sqrt(2) * kSmoothingParameter)),
   // s_i = sqrt(z_i^2 + max((z_i - 1)^2, 1)) * s_{i-1},
   // s_0 = s_base.
-  double denum = std::sqrt(2) * kSmoothingParameter;
+  double s_prev = s_base_;
   double s_curr = s_base_;
   int i = 0;
   for (; s_curr <= s; ++i) {
-    double z = std::floor(s_curr / denum);
-    double t0 = std::max((z - 1) * (z - 1), 1.0);
-    double t1 = z * z;
-    s_curr *= std::sqrt(t0 + t1);
-  }
-  return i - 1;
-}
-
-template <typename Integer>
-absl::StatusOr<std::pair<Integer, double>>
-DiscreteGaussianSampler<Integer>::SampleIIterative(SecurePrng& prng,
-                                                   int i) const {
-  if (i < 0) {
-    return absl::InvalidArgumentError("`i` cannot be negative.");
-  }
-
-  // Base case: sample from the base distribution.
-  if (i == 0) {
-    RLWE_ASSIGN_OR_RETURN(Integer x, Sample(prng));
-    return std::make_pair(x, s_base_);
-  }
-
-  // Iterative implementation of SampleI of https://eprint.iacr.org/2017/259,
-  // which returns a sample from the discrete Gaussian over integers, with
-  // center zero and standard deviation s_i, where
-  // s_i = sqrt(z_i^2 + max((z_i - 1)^2, 1)) * s_{i-1}, and
-  // z_i = floor(s_{i-1} / sqrt(2) * kSmoothingParameter).
-  // The algorithm SampleI(i) is recursively defined as:
-  // 1. x_1 <- SampleI(i - 1);
-  // 2. x_2 <- SampleI(i - 1);
-  // 3. return z_i * x_1 + max(1, z_i - 1) * x2.
-  int num_samples = 1 << i;
-  std::vector<Integer> samples;
-  samples.reserve(num_samples);
-  for (int j = 0; j < num_samples; ++j) {
-    RLWE_ASSIGN_OR_RETURN(auto sample, Sample(prng));
-    samples.push_back(std::move(sample));
-  }
-
-  double s = s_base_;  // The value of s_lvl.
-  for (int lvl = 0; lvl < i; ++lvl) {
-    // Compute z_lvl and s_lvl from values in the previous iteration.
-    double z = std::floor(s / (std::sqrt(2) * kSmoothingParameter));
-    double t = std::max((z - 1) * (z - 1), 1.0) + z * z;
-    s *= std::sqrt(t);
-    Integer w = static_cast<Integer>(z);
-    Integer v = static_cast<Integer>(std::max(1.0, z - 1));
-
-    // samples[k * gap] stores the samples in the previous iteration, which
-    // are used to update the current iteration stored in samples[2 * k * gap].
-    int gap = 1 << lvl;
-    for (int j = 0; j < num_samples; j += 2 * gap) {
-      Integer x1 = samples[j];
-      Integer x2 = samples[j + gap];
-      Integer y1 = w * x1;
-      Integer y2 = v * x2;
-      samples[j] = y1 + y2;
+    s_prev = s_curr;
+    double next_s = AdvanceIterationSigma(s_curr, kSmoothingParameter).first;
+    if (next_s <= s_curr) {
+      return absl::InvalidArgumentError(
+          "`s_base` is too small for generic convolution sampling.");
     }
+    s_curr = next_s;
   }
-  // The root of the recursion tree has the desired sample.
-  return std::make_pair(samples[0], s);
+  int num_iterations = i - 1;
+  RLWE_RETURN_IF_ERROR(ComputeFinalMultiplier<Integer>(s, s_prev).status());
+  return num_iterations;
 }
 
 template class DiscreteGaussianSampler<Uint16>;

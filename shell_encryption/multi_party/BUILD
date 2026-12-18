@@ -106,7 +106,10 @@ cc_test(
     srcs = ["secret_key_share_test.cc"],
     deps = [
         ":secret_key_share",
+        "//shell_encryption:int256",
+        "//shell_encryption:statusor_fork",
         "//shell_encryption/multi_party/testing:parameters",
+        "//shell_encryption/rns:crt_interpolation",
         "//shell_encryption/rns:rns_context",
         "//shell_encryption/rns:rns_modulus",
         "//shell_encryption/rns:rns_polynomial",
@@ -116,7 +119,9 @@ cc_test(
         "//shell_encryption/testing:testing_prng",
         "@com_github_google_googletest//:gtest_main",
         "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/numeric:int128",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
     ],
 )
 
@@ -263,6 +268,7 @@ cc_test(
         "//shell_encryption/testing:testing_prng",
         "@com_github_google_googletest//:gtest_main",
         "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/numeric:int128",
         "@com_google_absl//absl/status",
     ],
 )
