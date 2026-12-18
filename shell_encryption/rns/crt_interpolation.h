@@ -20,6 +20,8 @@
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
+#include "absl/types/span.h"
 #include "shell_encryption/rns/rns_modulus.h"
 
 namespace rlwe {
@@ -86,6 +88,14 @@ absl::StatusOr<std::vector<BigInteger>> CrtInterpolation(
         "`modulus_hat_invs` must contain ", num_moduli, " elements."));
   }
 
+  int num_coeffs = coeff_vectors[0].size();
+  for (int i = 1; i < num_moduli; ++i) {
+    if (coeff_vectors[i].size() != num_coeffs) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "`coeff_vectors[", i, "]` must contain ", num_coeffs, " elements."));
+    }
+  }
+
   // Compute the composite modulus Q = q_0 * ... * q_L.
   BigInteger q{1};
   for (auto prime_modulus : moduli) {
@@ -93,7 +103,6 @@ absl::StatusOr<std::vector<BigInteger>> CrtInterpolation(
   }
 
   // Interpolate mod-Q.
-  int num_coeffs = coeff_vectors[0].size();
   std::vector<BigInteger> coeffs_q(num_coeffs, BigInteger{0});
   for (int i = 0; i < num_moduli; ++i) {
     auto mod_params_qi = moduli[i]->ModParams();

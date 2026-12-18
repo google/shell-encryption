@@ -15,6 +15,8 @@
 
 #include "shell_encryption/rns/crt_interpolation.h"
 
+#include <memory>
+#include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -22,12 +24,13 @@
 #include "absl/numeric/int128.h"
 #include "absl/random/random.h"
 #include "absl/status/status.h"
+#include "absl/strings/str_cat.h"
+#include "absl/types/span.h"
 #include "shell_encryption/int256.h"
 #include "shell_encryption/integral_types.h"
-#include "shell_encryption/montgomery.h"
 #include "shell_encryption/rns/rns_context.h"
+#include "shell_encryption/rns/rns_modulus.h"
 #include "shell_encryption/rns/testing/parameters.h"
-#include "shell_encryption/status_macros.h"
 #include "shell_encryption/testing/parameters.h"
 #include "shell_encryption/testing/status_matchers.h"
 #include "shell_encryption/testing/status_testing.h"
@@ -215,6 +218,46 @@ TYPED_TEST(CrtInterpolationTest, CrtInterpolationFailsIfWrongNumberOfModuli) {
       StatusIs(absl::StatusCode::kInvalidArgument,
                HasSubstr(absl::StrCat("`modulus_hat_invs` must contain ",
                                       num_moduli, " elements"))));
+}
+
+TYPED_TEST(CrtInterpolationTest,
+           CrtInterpolationFailsIfCoeffVectorsHaveMismatchedSizes) {
+  using Integer = typename TypeParam::Int;
+  using BigInteger = typename testing::CompositeModulus<Integer>::value_type;
+  int num_moduli = this->moduli_.size();
+  if (num_moduli < 2) {
+    GTEST_SKIP() << "Test requires at least two prime moduli.";
+  }
+
+  std::vector<BigInteger> modulus_hats =
+      RnsModulusComplements<TypeParam, BigInteger>(this->moduli_);
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<TypeParam> modulus_hat_invs,
+      this->rns_context_->MainPrimeModulusCrtFactors(num_moduli - 1));
+
+  // Shorter second coefficient vector.
+  std::vector<std::vector<TypeParam>> short_coeff_vectors =
+      this->GenerateZeros();
+  int expected_num_coeffs = short_coeff_vectors[0].size();
+  short_coeff_vectors[1].pop_back();
+  EXPECT_THAT(
+      (CrtInterpolation<TypeParam, BigInteger>(
+          short_coeff_vectors, this->moduli_, modulus_hats, modulus_hat_invs)),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr(absl::StrCat("`coeff_vectors[1]` must contain ",
+                                      expected_num_coeffs, " elements"))));
+
+  // Longer second coefficient vector.
+  std::vector<std::vector<TypeParam>> long_coeff_vectors =
+      this->GenerateZeros();
+  long_coeff_vectors[1].push_back(
+      TypeParam::ImportZero(this->moduli_[1]->ModParams()));
+  EXPECT_THAT(
+      (CrtInterpolation<TypeParam, BigInteger>(
+          long_coeff_vectors, this->moduli_, modulus_hats, modulus_hat_invs)),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr(absl::StrCat("`coeff_vectors[1]` must contain ",
+                                      expected_num_coeffs, " elements"))));
 }
 
 TYPED_TEST(CrtInterpolationTest,

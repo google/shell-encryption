@@ -153,6 +153,8 @@ cc_library(
         ":rns_modulus",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
     ],
 )
 
@@ -162,10 +164,9 @@ cc_test(
     deps = [
         ":crt_interpolation",
         ":rns_context",
+        ":rns_modulus",
         "//shell_encryption:int256",
         "//shell_encryption:integral_types",
-        "//shell_encryption:montgomery",
-        "//shell_encryption:statusor_fork",
         "//shell_encryption/rns/testing:parameters",
         "//shell_encryption/testing:matchers",
         "//shell_encryption/testing:parameters",
@@ -174,6 +175,8 @@ cc_test(
         "@com_google_absl//absl/numeric:int128",
         "@com_google_absl//absl/random",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
     ],
 )
 
