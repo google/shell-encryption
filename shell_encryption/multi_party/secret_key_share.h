@@ -16,16 +16,20 @@
 #ifndef RLWE_MULTI_PARTY_SECRET_KEY_SHARE_H_
 #define RLWE_MULTI_PARTY_SECRET_KEY_SHARE_H_
 
+#include <cstddef>
+#include <utility>
 #include <vector>
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "shell_encryption/prng/prng.h"
+#include "shell_encryption/rns/error_distribution.h"
 #include "shell_encryption/rns/rns_context.h"
 #include "shell_encryption/rns/rns_modulus.h"
 #include "shell_encryption/rns/rns_polynomial.h"
 #include "shell_encryption/sampler/discrete_gaussian.h"
+#include "shell_encryption/status_macros.h"
 
 namespace rlwe {
 namespace multi_party {
@@ -44,12 +48,39 @@ class SecretKeyShare {
       const RnsContext<ModularInt>* rns_context, SecurePrng* prng);
 
   // Returns the partial decryption contribution from this secret key share
-  // holder, for a ciphertext whose "a" component is given.
+  // holder, for a ciphertext whose "a" component is given. `SamplerInteger` can
+  // be wider than `Integer` when `s_flood` exceeds the representable range of
+  // `Integer`.
+  template <typename SamplerInteger>
   absl::StatusOr<RnsPolynomial<ModularInt>> PartialDecrypt(
       const RnsPolynomial<ModularInt>& ciphertext_component_a, double s_flood,
-      const DiscreteGaussianSampler<Integer>* dg_sampler, SecurePrng* prng,
-      RnsPolynomial<ModularInt>* error_flood,
-      RnsPolynomial<ModularInt>* wrap_around) const;
+      const DiscreteGaussianSampler<SamplerInteger>* dg_sampler,
+      SecurePrng* prng, RnsPolynomial<ModularInt>* error_flood,
+      RnsPolynomial<ModularInt>* wrap_around) const {
+    if (dg_sampler == nullptr) {
+      return absl::InvalidArgumentError("`dg_sampler` must not be null.");
+    }
+    if (prng == nullptr) {
+      return absl::InvalidArgumentError("`prng` must not be null.");
+    }
+
+    // Sample e_flood.
+    RLWE_ASSIGN_OR_RETURN(RnsPolynomial<ModularInt> d,
+                          SampleDiscreteGaussian<ModularInt>(
+                              LogN(), s_flood, moduli_, dg_sampler, prng));
+    return PartialDecryptWithNoise(ciphertext_component_a, std::move(d),
+                                   error_flood, wrap_around);
+  }
+
+  absl::StatusOr<RnsPolynomial<ModularInt>> PartialDecrypt(
+      const RnsPolynomial<ModularInt>& ciphertext_component_a, double s_flood,
+      std::nullptr_t, SecurePrng* prng, RnsPolynomial<ModularInt>* error_flood,
+      RnsPolynomial<ModularInt>* wrap_around) const {
+    return PartialDecrypt(
+        ciphertext_component_a, s_flood,
+        static_cast<const DiscreteGaussianSampler<Integer>*>(nullptr), prng,
+        error_flood, wrap_around);
+  }
 
   // Accessors
   int LogN() const { return key_.LogN(); }
@@ -71,6 +102,12 @@ class SecretKeyShare {
   explicit SecretKeyShare(RnsPolynomial<ModularInt> key,
                           std::vector<const PrimeModulus<ModularInt>*> moduli)
       : key_(std::move(key)), moduli_(std::move(moduli)) {}
+
+  absl::StatusOr<RnsPolynomial<ModularInt>> PartialDecryptWithNoise(
+      const RnsPolynomial<ModularInt>& ciphertext_component_a,
+      RnsPolynomial<ModularInt> noise_flood,
+      RnsPolynomial<ModularInt>* error_flood,
+      RnsPolynomial<ModularInt>* wrap_around) const;
 
   // The key polynomial
   RnsPolynomial<ModularInt> key_;
