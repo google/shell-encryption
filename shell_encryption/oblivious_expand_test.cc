@@ -18,8 +18,10 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <random>
+#include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -372,7 +374,7 @@ TEST_P(ObliviousExpandTest,
        ObliviousExpandWithKeyGeneratorOnMismatchedServerParams) {
   // ObliviousExpand should return an error if the ciphertexts in request use a
   // different RLWE parameter than the server
-  unsigned int log_compression_factor = kLogCoeffs;
+  unsigned int log_compression_factor = kLogCoeffsMismatchedServer - 1;
 
   // Create the galois generator using a normal RLWE degree
   ASSERT_OK_AND_ASSIGN(
@@ -431,6 +433,285 @@ TEST_P(ObliviousExpandTest, DefaultObliviousExpand) {
     ASSERT_OK_AND_ASSIGN(auto dec1, Decrypt(*key_, res[i]));
     ASSERT_OK_AND_ASSIGN(auto dec2, Decrypt(*key_, encryptions[i]));
     EXPECT_EQ(dec1, dec2);
+  }
+
+  EXPECT_THAT(expander->ObliviousExpand({}, /*levels_of_expand=*/0,
+                                        /*output_length=*/-1),
+              StatusIs(::absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Output length")));
+}
+
+TEST_P(ObliviousExpandTest, GaloisKeysTooManyKeys) {
+  std::vector<GaloisKey<uint_m>> too_many_keys = galois_keys_;
+  too_many_keys.push_back(galois_keys_.back());
+  EXPECT_THAT(GaloisKeysObliviousExpander<uint_m>::Create(
+                  too_many_keys, kLogT, params59_.get(), ntt_params_.get()),
+              StatusIs(::absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Number of GaloisKeys")));
+}
+
+TEST_P(ObliviousExpandTest, GaloisKeysCreateRejectsNullParams) {
+  EXPECT_THAT(GaloisKeysObliviousExpander<uint_m>::Create(
+                  galois_keys_, kLogT, /*modulus_params=*/nullptr,
+                  ntt_params_.get()),
+              StatusIs(::absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Modulus parameters")));
+  EXPECT_THAT(GaloisKeysObliviousExpander<uint_m>::Create(
+                  galois_keys_, kLogT, params59_.get(),
+                  /*ntt_params=*/nullptr),
+              StatusIs(::absl::StatusCode::kInvalidArgument,
+                       HasSubstr("NTT parameters")));
+}
+
+TEST_P(ObliviousExpandTest, GaloisKeysCreateRejectsInvalidNumCoeffs) {
+  for (int invalid_num_coeffs : {-1, 0, 3}) {
+    NttParameters<uint_m> bad_ntt_params;
+    bad_ntt_params.number_coeffs = invalid_num_coeffs;
+    EXPECT_THAT(GaloisKeysObliviousExpander<uint_m>::Create(
+                    galois_keys_, kLogT, params59_.get(), &bad_ntt_params),
+                StatusIs(::absl::StatusCode::kInvalidArgument,
+                         HasSubstr("positive power of two")));
+  }
+}
+
+TEST_P(ObliviousExpandTest, GaloisGeneratorCreateRejectsNullParams) {
+  ASSERT_OK_AND_ASSIGN(
+      auto generator,
+      GaloisKey<uint_m>::Create(
+          *key_, prng_type_,
+          GaloisGeneratorObliviousExpander<uint_m>::GetSubstitutionGenerator(),
+          10));
+  EXPECT_THAT(GaloisGeneratorObliviousExpander<uint_m>::Create(
+                  generator, kLogT, /*modulus_params=*/nullptr,
+                  ntt_params_.get()),
+              StatusIs(::absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Modulus parameters")));
+  EXPECT_THAT(GaloisGeneratorObliviousExpander<uint_m>::Create(
+                  generator, kLogT, params59_.get(), /*ntt_params=*/nullptr),
+              StatusIs(::absl::StatusCode::kInvalidArgument,
+                       HasSubstr("NTT parameters")));
+}
+
+TEST_P(ObliviousExpandTest, ObliviousExpandOutputLengthAvoidsInt32Overflow) {
+  ASSERT_OK_AND_ASSIGN(
+      auto generator,
+      GaloisKey<uint_m>::Create(
+          *key_, prng_type_,
+          GaloisGeneratorObliviousExpander<uint_m>::GetSubstitutionGenerator(),
+          10));
+  NttParameters<uint_m> large_ntt_params;
+  large_ntt_params.number_coeffs = 1 << 30;
+  ASSERT_OK_AND_ASSIGN(
+      auto expander,
+      GaloisGeneratorObliviousExpander<uint_m>::Create(
+          generator, kLogT, params59_.get(), &large_ntt_params));
+
+  std::vector<Ciphertext> two_cts(
+      2, Ciphertext(params59_.get(), error_params_.get()));
+  ASSERT_OK_AND_ASSIGN(
+      auto empty_res,
+      expander->ObliviousExpand(two_cts, /*levels_of_expand=*/30,
+                                /*output_length=*/0));
+  EXPECT_TRUE(empty_res.empty());
+
+  EXPECT_THAT(
+      expander->ObliviousExpand({two_cts[0]}, /*levels_of_expand=*/30,
+                                std::numeric_limits<int>::max()),
+      StatusIs(::absl::StatusCode::kInvalidArgument,
+               HasSubstr("Output length must be at most 1073741824")));
+}
+
+TEST_P(ObliviousExpandTest, ObliviousExpandRejectsLevelsExceedingLogCoeffs) {
+  ASSERT_OK_AND_ASSIGN(
+      auto req, CompressAndEncryptVector(kTotalSize, {0}, kLogCoeffs));
+  ASSERT_OK_AND_ASSIGN(
+      auto keys_expander,
+      GaloisKeysObliviousExpander<uint_m>::Create(
+          galois_keys_, kLogT, params59_.get(), ntt_params_.get()));
+  ASSERT_OK_AND_ASSIGN(
+      auto generator,
+      GaloisKey<uint_m>::Create(
+          *key_, prng_type_,
+          GaloisGeneratorObliviousExpander<uint_m>::GetSubstitutionGenerator(),
+          10));
+  ASSERT_OK_AND_ASSIGN(
+      auto generator_expander,
+      GaloisGeneratorObliviousExpander<uint_m>::Create(
+          generator, kLogT, params59_.get(), ntt_params_.get()));
+
+  for (int invalid_levels :
+       {-1, static_cast<int>(kLogCoeffs) + 1, 30, 31}) {
+    EXPECT_THAT(keys_expander->ObliviousExpand(req, invalid_levels, kTotalSize),
+                StatusIs(::absl::StatusCode::kInvalidArgument,
+                         HasSubstr("levels of expansion")));
+    EXPECT_THAT(
+        generator_expander->ObliviousExpand(req, invalid_levels, kTotalSize),
+        StatusIs(::absl::StatusCode::kInvalidArgument,
+                 HasSubstr("levels of expansion")));
+  }
+}
+
+TEST_P(ObliviousExpandTest, ObliviousExpandRejectsLevelsExceedingKeyCount) {
+  ASSERT_OK_AND_ASSIGN(
+      auto req,
+      CompressAndEncryptVector(kTotalSize, {0}, /*log_compression_factor=*/2));
+  ASSERT_OK_AND_ASSIGN(
+      auto expander,
+      GaloisKeysObliviousExpander<uint_m>::Create(
+          {galois_keys_[0]}, kLogT, params59_.get(), ntt_params_.get()));
+
+  EXPECT_THAT(expander->ObliviousExpand(req, /*levels_of_expand=*/2, kTotalSize),
+              StatusIs(::absl::StatusCode::kInvalidArgument,
+                       HasSubstr("levels of expansion")));
+}
+
+TEST_P(ObliviousExpandTest, ObliviousExpandTruncatesToOutputLength) {
+  std::vector<uint_m::Int> zero(kCoeffs, 0);
+  std::vector<uint_m::Int> one(zero);
+  one[0] = 1;
+
+  ASSERT_OK_AND_ASSIGN(
+      auto expander,
+      GaloisKeysObliviousExpander<uint_m>::Create(
+          galois_keys_, kLogT, params59_.get(), ntt_params_.get()));
+
+  const int log_compression_factor = 4;
+  ASSERT_OK_AND_ASSIGN(
+      auto encryptions,
+      CompressAndEncryptVector(kTotalSize, {0, 3}, log_compression_factor));
+  ASSERT_GT(encryptions.size(), 1);
+
+  ASSERT_OK_AND_ASSIGN(
+      auto empty_res,
+      expander->ObliviousExpand(encryptions, log_compression_factor,
+                                /*output_length=*/0));
+  EXPECT_TRUE(empty_res.empty());
+
+  ASSERT_OK_AND_ASSIGN(
+      auto single_res,
+      expander->ObliviousExpand(encryptions, log_compression_factor,
+                                /*output_length=*/1));
+  ASSERT_EQ(single_res.size(), 1);
+  ASSERT_OK_AND_ASSIGN(std::vector<uint_m::Int> decrypted,
+                       Decrypt(*key_, single_res[0]));
+  EXPECT_EQ(decrypted, one);
+}
+
+TEST_P(ObliviousExpandTest,
+       ObliviousExpandExpandsAndValidatesWhenInputMatchesOutputLength) {
+  std::vector<uint_m::Int> one(kCoeffs, 0);
+  one[0] = 1;
+
+  ASSERT_OK_AND_ASSIGN(
+      auto expander,
+      GaloisKeysObliviousExpander<uint_m>::Create(
+          galois_keys_, kLogT, params59_.get(), ntt_params_.get()));
+
+  const int log_compression_factor = 4;
+  ASSERT_OK_AND_ASSIGN(
+      auto single_ct,
+      CompressAndEncryptVector(/*total_size=*/1, {0}, log_compression_factor));
+  ASSERT_EQ(single_ct.size(), 1);
+
+  ASSERT_OK_AND_ASSIGN(
+      auto expanded,
+      expander->ObliviousExpand(single_ct, log_compression_factor,
+                                /*output_length=*/1));
+  ASSERT_EQ(expanded.size(), 1);
+  ASSERT_OK_AND_ASSIGN(std::vector<uint_m::Int> decrypted,
+                       Decrypt(*key_, expanded[0]));
+  EXPECT_EQ(decrypted, one);
+
+  ASSERT_OK_AND_ASSIGN(auto ntt_params_server,
+                       InitializeNttParameters<uint_m>(
+                           kLogCoeffsMismatchedServer, params59_.get()));
+  ASSERT_OK_AND_ASSIGN(
+      auto noop_level_expander,
+      GaloisKeysObliviousExpander<uint_m>::Create(
+          {}, kLogT, params59_.get(), &ntt_params_server));
+  EXPECT_THAT(
+      noop_level_expander->ObliviousExpand(single_ct, /*levels_of_expand=*/0,
+                                           /*output_length=*/1),
+      StatusIs(::absl::StatusCode::kInvalidArgument,
+               HasSubstr("Ciphertext in request must have")));
+}
+
+TEST_P(ObliviousExpandTest, ObliviousExpandRejectsMalformedCiphertexts) {
+  ASSERT_OK_AND_ASSIGN(
+      auto expander,
+      GaloisKeysObliviousExpander<uint_m>::Create(
+          galois_keys_, kLogT, params59_.get(), ntt_params_.get()));
+  Polynomial<uint_m> valid_poly(kCoeffs, params59_.get());
+
+  Ciphertext empty_ct(params59_.get(), error_params_.get());
+  for (int levels : {0, 1}) {
+    EXPECT_THAT(expander->ObliviousExpand({empty_ct}, levels, 1),
+                StatusIs(::absl::StatusCode::kInvalidArgument,
+                         HasSubstr("must not be empty")));
+    for (int bad_len : {kCoeffs - 2, 2 * kCoeffs}) {
+      Polynomial<uint_m> bad_poly(bad_len, params59_.get());
+      Ciphertext bad_c1({valid_poly, bad_poly}, /*power_of_s=*/1, /*error=*/0,
+                        params59_.get(), error_params_.get());
+      EXPECT_THAT(expander->ObliviousExpand({bad_c1}, levels, 1),
+                  StatusIs(::absl::StatusCode::kInvalidArgument,
+                           HasSubstr("Ciphertext in request must have")));
+    }
+  }
+
+  for (int bad_parts : {1, 3}) {
+    std::vector<Polynomial<uint_m>> comps(bad_parts, valid_poly);
+    Ciphertext bad_len_ct(std::move(comps), /*power_of_s=*/1, /*error=*/0,
+                          params59_.get(), error_params_.get());
+    EXPECT_THAT(expander->ObliviousExpand({bad_len_ct}, /*levels_of_expand=*/1,
+                                          /*output_length=*/1),
+                StatusIs(::absl::StatusCode::kInvalidArgument,
+                         HasSubstr("2 components")));
+  }
+
+  for (int bad_power : {0, 3, std::numeric_limits<int>::max()}) {
+    Ciphertext bad_power_ct({valid_poly, valid_poly}, bad_power, /*error=*/0,
+                            params59_.get(), error_params_.get());
+    EXPECT_THAT(
+        expander->ObliviousExpand({bad_power_ct}, /*levels_of_expand=*/1,
+                                  /*output_length=*/1),
+        StatusIs(::absl::StatusCode::kInvalidArgument,
+                 HasSubstr("power of s equal to 1")));
+  }
+
+  Ciphertext null_err_ct({valid_poly, valid_poly}, /*power_of_s=*/1,
+                         /*error=*/0, params59_.get(),
+                         /*error_params=*/nullptr);
+  EXPECT_THAT(expander->ObliviousExpand({null_err_ct}, /*levels_of_expand=*/1,
+                                        /*output_length=*/1),
+              StatusIs(::absl::StatusCode::kInvalidArgument,
+                       HasSubstr("error parameters")));
+
+  Ciphertext null_mod_ct({valid_poly, valid_poly}, /*power_of_s=*/1,
+                         /*error=*/0, /*modulus_params=*/nullptr,
+                         error_params_.get());
+  EXPECT_THAT(expander->ObliviousExpand({null_mod_ct}, /*levels_of_expand=*/1,
+                                        /*output_length=*/1),
+              StatusIs(::absl::StatusCode::kInvalidArgument,
+                       HasSubstr("modulus parameters")));
+
+  ASSERT_OK_AND_ASSIGN(auto other_params, uint_m::Params::Create(kModulus44));
+  Ciphertext mismatched_mod_ct({valid_poly, valid_poly}, /*power_of_s=*/1,
+                               /*error=*/0, other_params.get(),
+                               error_params_.get());
+  EXPECT_THAT(expander->ObliviousExpand({mismatched_mod_ct},
+                                        /*levels_of_expand=*/1,
+                                        /*output_length=*/1),
+              StatusIs(::absl::StatusCode::kInvalidArgument,
+                       HasSubstr("modulus must match")));
+}
+
+TEST_P(ObliviousExpandTest, MakeCompressedVectorRejectsOutOfRangeLogFactor) {
+  for (int invalid_log_factor : {-1, 31}) {
+    EXPECT_THAT(
+        MakeCompressedVector<uint_m>(kTotalSize, {0}, invalid_log_factor,
+                                     params59_.get(), ntt_params_.get()),
+        StatusIs(::absl::StatusCode::kInvalidArgument,
+                 HasSubstr("Compression factor")));
   }
 }
 

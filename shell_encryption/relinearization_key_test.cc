@@ -546,6 +546,145 @@ TEST_P(RelinearizationKeyTest, InvalidDeserialize) {
                            "number of matrix entries."))));
 }
 
+TEST_P(RelinearizationKeyTest, DeserializeRejectsNullParams) {
+  ASSERT_OK_AND_ASSIGN(std::string key_prng_seed, GenerateSeed());
+  ASSERT_OK_AND_ASSIGN(auto key_prng, CreatePrng(key_prng_seed));
+  ASSERT_OK_AND_ASSIGN(
+      auto key,
+      Key::Sample(kLogCoeffs, kDefaultVariance, kLogPlaintextModulus,
+                  params80_.get(), ntt_params80_.get(), key_prng.get()));
+  ASSERT_OK_AND_ASSIGN(
+      auto relinearization_key,
+      rlwe::RelinearizationKey<uint_m>::Create(key, prng_type_, /*num_parts=*/3,
+                                               kLargeLogDecompositionModulus));
+  ASSERT_OK_AND_ASSIGN(rlwe::SerializedRelinearizationKey serialized,
+                       relinearization_key.Serialize());
+
+  EXPECT_THAT(RelinearizationKey::Deserialize(
+                  serialized, /*modulus_params=*/nullptr, ntt_params80_.get()),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("modulus_params")));
+  EXPECT_THAT(RelinearizationKey::Deserialize(serialized, params80_.get(),
+                                              /*ntt_params=*/nullptr),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("ntt_params")));
+}
+
+TEST_P(RelinearizationKeyTest, DeserializeRejectsInvalidNumCoeffs) {
+  ASSERT_OK_AND_ASSIGN(std::string key_prng_seed, GenerateSeed());
+  ASSERT_OK_AND_ASSIGN(auto key_prng, CreatePrng(key_prng_seed));
+  ASSERT_OK_AND_ASSIGN(
+      auto key,
+      Key::Sample(kLogCoeffs, kDefaultVariance, kLogPlaintextModulus,
+                  params80_.get(), ntt_params80_.get(), key_prng.get()));
+  ASSERT_OK_AND_ASSIGN(
+      auto relinearization_key,
+      rlwe::RelinearizationKey<uint_m>::Create(key, prng_type_, /*num_parts=*/3,
+                                               kLargeLogDecompositionModulus));
+  ASSERT_OK_AND_ASSIGN(rlwe::SerializedRelinearizationKey serialized,
+                       relinearization_key.Serialize());
+
+  for (int invalid_num_coeffs : {-1, 0, 3}) {
+    rlwe::NttParameters<uint_m> bad_ntt_params;
+    bad_ntt_params.number_coeffs = invalid_num_coeffs;
+    EXPECT_THAT(RelinearizationKey::Deserialize(serialized, params80_.get(),
+                                                &bad_ntt_params),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("positive power of two")));
+  }
+}
+
+TEST_P(RelinearizationKeyTest, DeserializeRejectsInvalidSubstitutionPower) {
+  ASSERT_OK_AND_ASSIGN(std::string key_prng_seed, GenerateSeed());
+  ASSERT_OK_AND_ASSIGN(auto key_prng, CreatePrng(key_prng_seed));
+  ASSERT_OK_AND_ASSIGN(
+      auto key,
+      Key::Sample(kLogCoeffs, kDefaultVariance, kLogPlaintextModulus,
+                  params80_.get(), ntt_params80_.get(), key_prng.get()));
+  ASSERT_OK_AND_ASSIGN(
+      auto relinearization_key,
+      rlwe::RelinearizationKey<uint_m>::Create(key, prng_type_, /*num_parts=*/3,
+                                               kLargeLogDecompositionModulus));
+  ASSERT_OK_AND_ASSIGN(rlwe::SerializedRelinearizationKey serialized,
+                       relinearization_key.Serialize());
+
+  for (int invalid_power : {-1, 0, 2, 2 * kCoeffs, 2 * kCoeffs + 1}) {
+    serialized.set_power_of_s(invalid_power);
+    EXPECT_THAT(RelinearizationKey::Deserialize(serialized, params80_.get(),
+                                                ntt_params80_.get()),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("Substitution power")));
+  }
+}
+
+TEST_P(RelinearizationKeyTest, DeserializeAcceptsMaxValidSubstitutionPower) {
+  ASSERT_OK_AND_ASSIGN(std::string key_prng_seed, GenerateSeed());
+  ASSERT_OK_AND_ASSIGN(auto key_prng, CreatePrng(key_prng_seed));
+  ASSERT_OK_AND_ASSIGN(
+      auto key,
+      Key::Sample(kLogCoeffs, kDefaultVariance, kLogPlaintextModulus,
+                  params80_.get(), ntt_params80_.get(), key_prng.get()));
+  const int max_power = 2 * kCoeffs - 1;
+  ASSERT_OK_AND_ASSIGN(
+      auto relinearization_key,
+      rlwe::RelinearizationKey<uint_m>::Create(
+          key, prng_type_, /*num_parts=*/2, kLargeLogDecompositionModulus,
+          /*substitution_power=*/max_power));
+  ASSERT_OK_AND_ASSIGN(rlwe::SerializedRelinearizationKey serialized,
+                       relinearization_key.Serialize());
+
+  ASSERT_OK_AND_ASSIGN(
+      auto deserialized,
+      RelinearizationKey::Deserialize(serialized, params80_.get(),
+                                      ntt_params80_.get()));
+  EXPECT_EQ(deserialized.SubstitutionPower(), max_power);
+}
+
+TEST_P(RelinearizationKeyTest, DeserializeRejectsMismatchedNumCoeffs) {
+  ASSERT_OK_AND_ASSIGN(std::string key_prng_seed, GenerateSeed());
+  ASSERT_OK_AND_ASSIGN(auto key_prng, CreatePrng(key_prng_seed));
+  ASSERT_OK_AND_ASSIGN(
+      auto key,
+      Key::Sample(kLogCoeffs, kDefaultVariance, kLogPlaintextModulus,
+                  params80_.get(), ntt_params80_.get(), key_prng.get()));
+  ASSERT_OK_AND_ASSIGN(
+      auto relinearization_key,
+      rlwe::RelinearizationKey<uint_m>::Create(key, prng_type_, /*num_parts=*/3,
+                                               kLargeLogDecompositionModulus));
+  ASSERT_OK_AND_ASSIGN(rlwe::SerializedRelinearizationKey serialized,
+                       relinearization_key.Serialize());
+
+  Polynomial short_poly(/*len=*/1, params80_.get());
+  ASSERT_OK_AND_ASSIGN(*serialized.mutable_c(0),
+                       short_poly.Serialize(params80_.get()));
+
+  EXPECT_THAT(RelinearizationKey::Deserialize(serialized, params80_.get(),
+                                              ntt_params80_.get()),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Number of coefficients")));
+}
+
+TEST_P(RelinearizationKeyTest, ApplyToRejectsMismatchedCiphertextNumCoeffs) {
+  ASSERT_OK_AND_ASSIGN(std::string key_prng_seed, GenerateSeed());
+  ASSERT_OK_AND_ASSIGN(auto key_prng, CreatePrng(key_prng_seed));
+  ASSERT_OK_AND_ASSIGN(
+      auto key,
+      Key::Sample(kLogCoeffs, kDefaultVariance, kLogPlaintextModulus,
+                  params80_.get(), ntt_params80_.get(), key_prng.get()));
+  ASSERT_OK_AND_ASSIGN(
+      auto relinearization_key,
+      rlwe::RelinearizationKey<uint_m>::Create(key, prng_type_, /*num_parts=*/3,
+                                               kLargeLogDecompositionModulus));
+
+  Polynomial valid_poly(kCoeffs, params80_.get());
+  Polynomial bad_poly(2 * kCoeffs, params80_.get());
+  Ciphertext bad_ct({valid_poly, valid_poly, bad_poly}, /*power_of_s=*/1,
+                    /*error=*/0, params80_.get(), error_params80_.get());
+  EXPECT_THAT(relinearization_key.ApplyTo(bad_ct),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("ciphertext component")));
+}
+
 TEST_P(RelinearizationKeyTest, SerializeKey) {
   ASSERT_OK_AND_ASSIGN(std::string key_prng_seed, GenerateSeed());
   ASSERT_OK_AND_ASSIGN(auto key_prng, CreatePrng(key_prng_seed));

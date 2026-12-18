@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
 #include "shell_encryption/relinearization_key.h"
 #include "shell_encryption/status_macros.h"
@@ -92,6 +93,16 @@ class GaloisKey {
       const SerializedGaloisKey& serialized,
       const typename ModularInt::Params* modulus_params,
       const NttParameters<ModularInt>* ntt_params) {
+    if (serialized.key().num_parts() != 2) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "The number of parts, ", serialized.key().num_parts(),
+          ", must be 2."));
+    }
+    if (serialized.key().power_of_s() <= 1) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Substitution power, ", serialized.key().power_of_s(),
+          ", must be greater than 1."));
+    }
     RLWE_ASSIGN_OR_RETURN(RelinearizationKey<ModularInt> key,
                           RelinearizationKey<ModularInt>::Deserialize(
                               serialized.key(), modulus_params, ntt_params));

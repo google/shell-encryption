@@ -15,11 +15,13 @@
 
 #include "shell_encryption/relinearization_key.h"
 
+#include <cstdint>
 #include <memory>
 
 #include "absl/memory/memory.h"
 #include "absl/numeric/int128.h"
 #include "absl/status/status.h"
+#include "absl/strings/str_cat.h"
 #include "shell_encryption/bits_util.h"
 #include "shell_encryption/montgomery.h"
 #include "shell_encryption/prng/prng.h"
@@ -146,6 +148,12 @@ RelinearizationKey<ModularInt>::RelinearizationKeyPart::ApplyPartTo(
     const Polynomial<ModularInt>& ciphertext_part,
     const typename ModularInt::Params* modulus_params,
     const NttParameters<ModularInt>* ntt_params) const {
+  if (ciphertext_part.Len() != ntt_params->number_coeffs) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Number of coefficients in ciphertext component, ",
+        ciphertext_part.Len(), ", must equal ", ntt_params->number_coeffs,
+        "."));
+  }
   // Convert ciphertext out of NTT form.
   std::vector<ModularInt> ciphertext_coefficients =
       ciphertext_part.InverseNtt(ntt_params, modulus_params);
@@ -178,6 +186,12 @@ RelinearizationKey<ModularInt>::RelinearizationKeyPart::Deserialize(
   matrix[1].reserve(dimension);
 
   for (int i = 0; i < dimension; i++) {
+    if (polynomials[i].num_coeffs() != ntt_params->number_coeffs) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Number of coefficients in serialized polynomial, ",
+          polynomials[i].num_coeffs(), ", must equal ",
+          ntt_params->number_coeffs, "."));
+    }
     RLWE_ASSIGN_OR_RETURN(auto elt, Polynomial<ModularInt>::Deserialize(
                                         polynomials[i], modulus_params));
     matrix[0].push_back(std::move(elt));
@@ -367,6 +381,27 @@ RelinearizationKey<ModularInt>::Deserialize(
     const SerializedRelinearizationKey& serialized,
     const typename ModularInt::Params* modulus_params,
     const NttParameters<ModularInt>* ntt_params) {
+  if (modulus_params == nullptr) {
+    return absl::InvalidArgumentError("modulus_params must not be null.");
+  }
+  if (ntt_params == nullptr) {
+    return absl::InvalidArgumentError("ntt_params must not be null.");
+  }
+  if (ntt_params->number_coeffs <= 0 ||
+      internal::CountOnes64(static_cast<uint64_t>(ntt_params->number_coeffs)) !=
+          1) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Number of coefficients, ", ntt_params->number_coeffs,
+                     ", must be a positive power of two."));
+  }
+  const int64_t two_n = 2 * static_cast<int64_t>(ntt_params->number_coeffs);
+  if (serialized.power_of_s() <= 0 || serialized.power_of_s() % 2 == 0 ||
+      serialized.power_of_s() >= two_n) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Substitution power, ", serialized.power_of_s(),
+        ", must be a positive odd integer less than ", two_n, "."));
+  }
+
   // Verifies that the number of polynomials in serialized is expected.
   // A RelinearizationKey can decrypt ciphertexts with num_parts number of
   // components corresponding to decryption under (1, s, ..., s^k) or (1,

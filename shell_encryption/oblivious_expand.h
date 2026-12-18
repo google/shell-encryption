@@ -17,12 +17,21 @@
 #ifndef PRIVACY_PRIVATE_RETRIEVAL_EXPAND_H_
 #define PRIVACY_PRIVATE_RETRIEVAL_EXPAND_H_
 
+#include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <iterator>
+#include <limits>
+#include <map>
 #include <memory>
+#include <utility>
+#include <vector>
 
 #include "absl/memory/memory.h"
 #include "absl/status/status.h"
+#include "absl/strings/str_cat.h"
+#include "shell_encryption/bits_util.h"
 #include "shell_encryption/galois_key.h"
 #include "shell_encryption/integral_types.h"
 #include "shell_encryption/ntt_parameters.h"
@@ -48,6 +57,22 @@ absl::Status AbsorbNttMonomialInPlace(
   RLWE_RETURN_IF_ERROR(ciphertext->AbsorbInPlace(monomial_ntt));
   ciphertext->SetError(error_estimate);  // Reset the error estimate.
   return absl::OkStatus();
+}
+
+// Validates `ntt_params` and returns log2(ntt_params->number_coeffs).
+template <typename ModularInt>
+StatusOr<int> LogNumCoeffs(const NttParameters<ModularInt>* ntt_params) {
+  if (ntt_params == nullptr) {
+    return absl::InvalidArgumentError("NTT parameters must not be null.");
+  }
+  int num_coeffs = ntt_params->number_coeffs;
+  if (num_coeffs <= 0 || CountOnes64(static_cast<Uint64>(num_coeffs)) != 1) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Number of coefficients, ", num_coeffs,
+                     ", must be a positive power of two."));
+  }
+  return 63 - static_cast<int>(
+                  CountLeadingZeros64(static_cast<Uint64>(num_coeffs)));
 }
 
 }  // namespace internal
@@ -95,41 +120,50 @@ class ObliviousExpander {
   virtual StatusOr<std::vector<SymmetricRlweCiphertext<ModularInt>>>
   ObliviousExpand(std::vector<SymmetricRlweCiphertext<ModularInt>> ciphertexts,
                   int levels_of_expand, int output_length) {
+    if (modulus_params_ == nullptr) {
+      return absl::InvalidArgumentError("Modulus parameters must not be null.");
+    }
     if (output_length < 0) {
       return absl::InvalidArgumentError("Output length must be at least 0");
     }
-    if (levels_of_expand < 0 || levels_of_expand >= 32) {
-      return absl::InvalidArgumentError(
-          "The number of levels of expansion must fall within [0, 32)");
-    }
-
-    // If the number of ciphertexts is already output_length, return
-    // ciphertexts.
-    if (ciphertexts.size() == output_length) {
-      return ciphertexts;
+    RLWE_ASSIGN_OR_RETURN(int log_num_coeffs,
+                          internal::LogNumCoeffs(ntt_params_));
+    if (levels_of_expand < 0 || levels_of_expand > log_num_coeffs) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "The number of levels of expansion, ", levels_of_expand,
+          ", must fall within [0, ", log_num_coeffs, "]"));
     }
 
     // Check that the output length is within range.
-    int max_length = ciphertexts.size() * (1 << levels_of_expand);
-    if (output_length > max_length) {
-      return absl::InvalidArgumentError(
-          absl::StrCat("Output length must be at most ", max_length));
+    const uint64_t expansion_factor = uint64_t{1} << levels_of_expand;
+    const uint64_t num_ciphertexts = ciphertexts.size();
+    const uint64_t requested_length = static_cast<uint64_t>(output_length);
+    if (num_ciphertexts <=
+            std::numeric_limits<uint64_t>::max() / expansion_factor &&
+        requested_length > num_ciphertexts * expansion_factor) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Output length must be at most ",
+          num_ciphertexts * expansion_factor));
     }
 
     std::vector<SymmetricRlweCiphertext<ModularInt>> result;
-    result.reserve(max_length);
+    result.reserve(output_length);
 
-    for (const auto& ciphertext : ciphertexts) {
+    for (auto& ciphertext : ciphertexts) {
+      if (result.size() >= static_cast<size_t>(output_length)) {
+        break;
+      }
       RLWE_ASSIGN_OR_RETURN(
           auto expanded,
           ExpandCiphertext(std::move(ciphertext), levels_of_expand));
+      const size_t remaining =
+          static_cast<size_t>(output_length) - result.size();
+      const size_t to_append = std::min(expanded.size(), remaining);
       result.insert(result.end(), std::make_move_iterator(expanded.begin()),
-                    std::make_move_iterator(expanded.end()));
+                    std::make_move_iterator(expanded.begin() + to_append));
     }
 
-    if (result.size() > output_length) {
-      result.erase(result.begin() + output_length, result.end());
-    } else if (result.size() < output_length) {
+    if (result.size() < static_cast<size_t>(output_length)) {
       return absl::InvalidArgumentError(
           "Insufficient result ciphertexts generated");
     }
@@ -172,13 +206,53 @@ class ObliviousExpander {
   // Expands a single ciphertext.
   StatusOr<std::vector<SymmetricRlweCiphertext<ModularInt>>> ExpandCiphertext(
       SymmetricRlweCiphertext<ModularInt> ciphertext, int levels_of_expand) {
+    if (modulus_params_ == nullptr) {
+      return absl::InvalidArgumentError("Modulus parameters must not be null.");
+    }
+    RLWE_ASSIGN_OR_RETURN(int log_num_coeffs,
+                          internal::LogNumCoeffs(ntt_params_));
+    if (levels_of_expand < 0 || levels_of_expand > log_num_coeffs) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "The number of levels of expansion, ", levels_of_expand,
+          ", must fall within [0, ", log_num_coeffs, "]"));
+    }
     int output_size = 1 << levels_of_expand;
-    RLWE_ASSIGN_OR_RETURN(auto comp0, ciphertext.Component(0));
-    int num_coeffs = comp0.Len();
-    if (num_coeffs != ntt_params_->number_coeffs) {
+    if (ciphertext.Len() == 0) {
       return absl::InvalidArgumentError(
-          absl::StrCat("Ciphertext in request must have ",
-                       ntt_params_->number_coeffs, " coefficients"));
+          "Ciphertext in request must not be empty.");
+    }
+    if (levels_of_expand > 0) {
+      if (ciphertext.Len() != 2) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "Ciphertext in request must have 2 components, got ",
+            ciphertext.Len()));
+      }
+      if (ciphertext.PowerOfS() != 1) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "Ciphertext in request must have power of s equal to 1, got ",
+            ciphertext.PowerOfS()));
+      }
+      if (ciphertext.ErrorParams() == nullptr) {
+        return absl::InvalidArgumentError(
+            "Ciphertext error parameters must not be null.");
+      }
+      if (ciphertext.ModulusParams() == nullptr) {
+        return absl::InvalidArgumentError(
+            "Ciphertext modulus parameters must not be null.");
+      }
+      if (ciphertext.ModulusParams()->modulus != modulus_params_->modulus) {
+        return absl::InvalidArgumentError(
+            "Ciphertext modulus must match expander modulus.");
+      }
+    }
+    const int num_coeffs = ntt_params_->number_coeffs;
+    for (unsigned int i = 0; i < ciphertext.Len(); ++i) {
+      RLWE_ASSIGN_OR_RETURN(auto comp,
+                            ciphertext.Component(static_cast<int>(i)));
+      if (comp.Len() != num_coeffs) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "Ciphertext in request must have ", num_coeffs, " coefficients"));
+      }
     }
 
     std::vector<SymmetricRlweCiphertext<ModularInt>> result(
@@ -238,18 +312,29 @@ class GaloisKeysObliviousExpander : public ObliviousExpander<ModularInt> {
       std::vector<GaloisKey<ModularInt>> galois_keys, const int log_t,
       const typename ModularInt::Params* modulus_params,
       const NttParameters<ModularInt>* ntt_params) {
+    if (modulus_params == nullptr) {
+      return absl::InvalidArgumentError("Modulus parameters must not be null.");
+    }
+    RLWE_ASSIGN_OR_RETURN(int log_num_coeffs,
+                          internal::LogNumCoeffs(ntt_params));
+    if (galois_keys.size() > static_cast<size_t>(log_num_coeffs)) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Number of GaloisKeys, ", galois_keys.size(), ", must be at most ",
+          log_num_coeffs, "."));
+    }
+
     // Expect that the galois keys have the correct substitution powers.
     int num_coeffs = ntt_params->number_coeffs;
     std::map<int, int> key_index_for_substitution;
 
-    for (int i = 0; i < galois_keys.size(); i++) {
+    for (size_t i = 0; i < galois_keys.size(); i++) {
       int substitution_power = (num_coeffs >> i) + 1;
       if (galois_keys[i].SubstitutionPower() != substitution_power) {
         return absl::InvalidArgumentError(
             "Substitution power of the i'th GaloisKey must be (N / (2 ^ i)) + "
             "1");
       }
-      key_index_for_substitution[substitution_power] = i;
+      key_index_for_substitution[substitution_power] = static_cast<int>(i);
     }
 
     return std::make_unique<GaloisKeysObliviousExpander>(
@@ -266,6 +351,19 @@ class GaloisKeysObliviousExpander : public ObliviousExpander<ModularInt> {
         key_index_for_substitution_(std::move(key_index_for_substitution)),
         galois_keys_(std::move(galois_keys)) {}
 
+  StatusOr<std::vector<SymmetricRlweCiphertext<ModularInt>>> ObliviousExpand(
+      std::vector<SymmetricRlweCiphertext<ModularInt>> ciphertexts,
+      int levels_of_expand, int output_length) override {
+    if (levels_of_expand < 0 ||
+        static_cast<size_t>(levels_of_expand) > galois_keys_.size()) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "The number of levels of expansion, ", levels_of_expand,
+          ", must fall within [0, ", galois_keys_.size(), "]"));
+    }
+    return ObliviousExpander<ModularInt>::ObliviousExpand(
+        std::move(ciphertexts), levels_of_expand, output_length);
+  }
+
  protected:
   // If a galois key with a matching substitution_power is found, the
   // substitution is applied directly and the ciphertext is relinearized with
@@ -273,12 +371,16 @@ class GaloisKeysObliviousExpander : public ObliviousExpander<ModularInt> {
   StatusOr<SymmetricRlweCiphertext<ModularInt>> SubstitutionWithKeys(
       const SymmetricRlweCiphertext<ModularInt>& ciphertext,
       int substitution_power) override {
+    auto it = key_index_for_substitution_.find(substitution_power);
+    if (it == key_index_for_substitution_.end() || it->second < 0 ||
+        static_cast<size_t>(it->second) >= galois_keys_.size()) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Missing GaloisKey for substitution power ", substitution_power));
+    }
     // Use GaloisKey matching substitution power.
     RLWE_ASSIGN_OR_RETURN(
         auto sub, ciphertext.Substitute(substitution_power, this->ntt_params_));
-    return galois_keys_[key_index_for_substitution_.find(substitution_power)
-                            ->second]
-        .ApplyTo(sub);
+    return galois_keys_[it->second].ApplyTo(sub);
   }
 
  private:
@@ -300,6 +402,10 @@ class GaloisGeneratorObliviousExpander : public ObliviousExpander<ModularInt> {
       GaloisKey<ModularInt> galois_generator, const int log_t,
       const typename ModularInt::Params* modulus_params,
       const NttParameters<ModularInt>* ntt_params) {
+    if (modulus_params == nullptr) {
+      return absl::InvalidArgumentError("Modulus parameters must not be null.");
+    }
+    RLWE_RETURN_IF_ERROR(internal::LogNumCoeffs(ntt_params).status());
     // Verify that the galois generator matches.
     if (galois_generator.SubstitutionPower() != kSubstitutionGenerator) {
       return absl::InvalidArgumentError(
@@ -354,8 +460,8 @@ class GaloisGeneratorObliviousExpander : public ObliviousExpander<ModularInt> {
   // (x->x^kSubstitutionGenerator) b times successively.
   rlwe::StatusOr<int> ComputeNumberSubstitutionsWithGenerator(
       int substitution_power) {
-    if (substitution_power < 5 ||
-        substitution_power >= 2 * number_coefficients_ ||
+    const int64_t two_n = 2 * static_cast<int64_t>(number_coefficients_);
+    if (substitution_power < 5 || substitution_power >= two_n ||
         internal::CountOnes64(static_cast<uint64_t>(substitution_power - 1)) !=
             1) {
       return absl::InvalidArgumentError(
@@ -368,11 +474,11 @@ class GaloisGeneratorObliviousExpander : public ObliviousExpander<ModularInt> {
                        " when generating the ObliviousExpander."));
     }
 
-    int power = 1;  // This invariant represents kSubstitutionGenerator^b % 2N.
-    for (int b = 1; b < 2 * number_coefficients_; b++) {
-      power = (power * kSubstitutionGenerator) % (2 * number_coefficients_);
+    int64_t power = 1;  // Invariant: kSubstitutionGenerator^b % 2N.
+    for (int64_t b = 1; b < two_n; b++) {
+      power = (power * kSubstitutionGenerator) % two_n;
       if (power == substitution_power) {
-        return b;
+        return static_cast<int>(b);
       }
     }
 
@@ -380,8 +486,8 @@ class GaloisGeneratorObliviousExpander : public ObliviousExpander<ModularInt> {
     // has been found, and therefore x->x^5 cannot be used repeatedly.
     return absl::InvalidArgumentError(
         absl::StrCat("The substitution power, ", substitution_power,
-                     " cannot be obtained in less than ",
-                     2 * number_coefficients_, " iterations."));
+                     " cannot be obtained in less than ", two_n,
+                     " iterations."));
   }
 
   // The galois key corresponding to a generator for the galois group.
@@ -408,8 +514,11 @@ class DefaultObliviousExpander : public ObliviousExpander<ModularInt> {
   StatusOr<std::vector<SymmetricRlweCiphertext<ModularInt>>> ObliviousExpand(
       std::vector<SymmetricRlweCiphertext<ModularInt>> ciphertexts,
       int levels_of_expand, int output_length) override {
+    if (output_length < 0) {
+      return absl::InvalidArgumentError("Output length must be at least 0");
+    }
     // No expansion, so ciphertexts must match the output length.
-    if (ciphertexts.size() != output_length) {
+    if (ciphertexts.size() != static_cast<size_t>(output_length)) {
       return absl::InvalidArgumentError(
           absl::StrCat("Output length must be ", ciphertexts.size()));
     }
@@ -446,19 +555,14 @@ StatusOr<std::vector<Polynomial<ModularInt>>> MakeCompressedVector(
     return absl::InvalidArgumentError("Total size must be strictly positive");
   }
 
-  if (log_compression_factor < 0 || log_compression_factor >= 32) {
-    return absl::InvalidArgumentError(
-        "Log of compression factor must fall within [0, 31]");
-  }
-
-  int compression_factor = 1 << log_compression_factor;
-  // Check error conditions.
-  if (compression_factor <= 0 ||
-      compression_factor > ntt_params->number_coeffs) {
+  RLWE_ASSIGN_OR_RETURN(int log_num_coeffs, internal::LogNumCoeffs(ntt_params));
+  if (log_compression_factor < 0 || log_compression_factor > log_num_coeffs) {
     return absl::InvalidArgumentError(
         absl::StrCat("Compression factor must fall within [1, ",
                      ntt_params->number_coeffs, "]"));
   }
+
+  int compression_factor = 1 << log_compression_factor;
 
   // Initialize the coefficients of the response to 0.
   std::vector<ModularInt> zero_vec(ntt_params->number_coeffs,

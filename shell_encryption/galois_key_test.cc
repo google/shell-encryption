@@ -402,6 +402,94 @@ TEST_P(GaloisKeyTest, SerializationsOfIdenticalKeysEqual) {
   EXPECT_THAT(serialized_copy, EqualsProto(serialized));
 }
 
+TEST_P(GaloisKeyTest, DeserializationFailsWithInvalidNumParts) {
+  int substitution_power = 3;
+  ASSERT_OK_AND_ASSIGN(auto key, SampleKey());
+  ASSERT_OK_AND_ASSIGN(auto galois_key, rlwe::GaloisKey<uint_m>::Create(
+                                            key, prng_type_, substitution_power,
+                                            kLargeLogDecompositionModulus));
+  ASSERT_OK_AND_ASSIGN(auto serialized, galois_key.Serialize());
+
+  for (int invalid_num_parts : {0, 1, 3}) {
+    serialized.mutable_key()->set_num_parts(invalid_num_parts);
+    EXPECT_THAT(rlwe::GaloisKey<uint_m>::Deserialize(
+                    serialized, params59_.get(), ntt_params_.get()),
+                StatusIs(::absl::StatusCode::kInvalidArgument,
+                         HasSubstr("The number of parts")));
+  }
+}
+
+TEST_P(GaloisKeyTest, DeserializationFailsWithInvalidSubstitutionPower) {
+  int substitution_power = 3;
+  ASSERT_OK_AND_ASSIGN(auto key, SampleKey());
+  ASSERT_OK_AND_ASSIGN(auto galois_key, rlwe::GaloisKey<uint_m>::Create(
+                                            key, prng_type_, substitution_power,
+                                            kLargeLogDecompositionModulus));
+  ASSERT_OK_AND_ASSIGN(auto serialized, galois_key.Serialize());
+
+  const int two_n = 2 * static_cast<int>(rlwe::testing::kCoeffs);
+  for (int invalid_power : {-1, 0, 1, 2, two_n, two_n + 1}) {
+    serialized.mutable_key()->set_power_of_s(invalid_power);
+    EXPECT_THAT(rlwe::GaloisKey<uint_m>::Deserialize(
+                    serialized, params59_.get(), ntt_params_.get()),
+                StatusIs(::absl::StatusCode::kInvalidArgument,
+                         HasSubstr("Substitution power")));
+  }
+}
+
+TEST_P(GaloisKeyTest, DeserializationFailsWithMismatchedNumCoeffs) {
+  int substitution_power = 3;
+  ASSERT_OK_AND_ASSIGN(auto key, SampleKey());
+  ASSERT_OK_AND_ASSIGN(auto galois_key, rlwe::GaloisKey<uint_m>::Create(
+                                            key, prng_type_, substitution_power,
+                                            kLargeLogDecompositionModulus));
+  ASSERT_OK_AND_ASSIGN(auto serialized, galois_key.Serialize());
+
+  Polynomial short_poly(/*len=*/1, params59_.get());
+  ASSERT_OK_AND_ASSIGN(*serialized.mutable_key()->mutable_c(0),
+                       short_poly.Serialize(params59_.get()));
+
+  EXPECT_THAT(rlwe::GaloisKey<uint_m>::Deserialize(serialized, params59_.get(),
+                                                   ntt_params_.get()),
+              StatusIs(::absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Number of coefficients")));
+}
+
+TEST_P(GaloisKeyTest, DeserializationFailsWithNullParams) {
+  int substitution_power = 3;
+  ASSERT_OK_AND_ASSIGN(auto key, SampleKey());
+  ASSERT_OK_AND_ASSIGN(auto galois_key, rlwe::GaloisKey<uint_m>::Create(
+                                            key, prng_type_, substitution_power,
+                                            kLargeLogDecompositionModulus));
+  ASSERT_OK_AND_ASSIGN(auto serialized, galois_key.Serialize());
+
+  EXPECT_THAT(rlwe::GaloisKey<uint_m>::Deserialize(
+                  serialized, /*modulus_params=*/nullptr, ntt_params_.get()),
+              StatusIs(::absl::StatusCode::kInvalidArgument,
+                       HasSubstr("modulus_params")));
+  EXPECT_THAT(rlwe::GaloisKey<uint_m>::Deserialize(serialized, params59_.get(),
+                                                   /*ntt_params=*/nullptr),
+              StatusIs(::absl::StatusCode::kInvalidArgument,
+                       HasSubstr("ntt_params")));
+}
+
+TEST_P(GaloisKeyTest, ApplyToRejectsMismatchedCiphertextNumCoeffs) {
+  ASSERT_OK_AND_ASSIGN(auto key, SampleKey());
+  ASSERT_OK_AND_ASSIGN(
+      auto galois_key,
+      rlwe::GaloisKey<uint_m>::Create(key, prng_type_, /*substitution_power=*/3,
+                                      kLargeLogDecompositionModulus));
+
+  const int num_coeffs = static_cast<int>(rlwe::testing::kCoeffs);
+  Polynomial valid_poly(num_coeffs, params59_.get());
+  Polynomial bad_poly(2 * num_coeffs, params59_.get());
+  Ciphertext bad_ct({valid_poly, bad_poly}, /*power_of_s=*/3, /*error=*/0,
+                    params59_.get(), error_params_.get());
+  EXPECT_THAT(galois_key.ApplyTo(bad_ct),
+              StatusIs(::absl::StatusCode::kInvalidArgument,
+                       HasSubstr("ciphertext component")));
+}
+
 INSTANTIATE_TEST_SUITE_P(ParameterizedTest, GaloisKeyTest,
                          ::testing::Values(rlwe::PRNG_TYPE_CHACHA,
                                            rlwe::PRNG_TYPE_HKDF));

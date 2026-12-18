@@ -543,6 +543,7 @@ cc_library(
         "@com_google_absl//absl/memory",
         "@com_google_absl//absl/numeric:int128",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
     ],
 )
 
@@ -581,6 +582,7 @@ cc_library(
     deps = [
         ":relinearization_key",
         ":statusor_fork",
+        "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
     ],
 )
@@ -763,6 +765,7 @@ cc_library(
     name = "oblivious_expand",
     hdrs = ["oblivious_expand.h"],
     deps = [
+        ":bits_util",
         ":galois_key",
         ":integral_types",
         ":ntt_parameters",
@@ -771,6 +774,7 @@ cc_library(
         ":symmetric_encryption",
         "@com_google_absl//absl/memory",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
     ],
 )
 
