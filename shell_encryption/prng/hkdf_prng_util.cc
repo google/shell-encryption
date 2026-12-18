@@ -19,6 +19,7 @@
 #include "absl/memory/memory.h"
 #include "absl/strings/str_cat.h"
 #include "shell_encryption/status_macros.h"
+#include "tink/secret_data.h"
 #include "tink/subtle/common_enums.h"
 #include "tink/subtle/hkdf.h"
 #include "tink/subtle/random.h"
@@ -30,7 +31,8 @@ absl::Status HkdfPrngResalt(absl::string_view key, int buffer_size,
                             std::vector<Uint8>* buffer) {
   std::string salt = absl::StrCat("salt", *salt_counter);
   auto status_or_buf = crypto::tink::subtle::Hkdf::ComputeHkdf(
-      crypto::tink::subtle::SHA256, key, salt, "", buffer_size);
+      crypto::tink::subtle::SHA256,
+      crypto::tink::SecretData(key), salt, "", buffer_size);
   if (!status_or_buf.ok()) {
     return status_or_buf.status();
   }

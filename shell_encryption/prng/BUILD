@@ -104,6 +104,7 @@ cc_library(
     deps = [
         "//shell_encryption:integral_types",
         "//shell_encryption:statusor_fork",
+        "@com_github_tink_crypto_tink_cc//tink:secret_data",
         "@com_github_tink_crypto_tink_cc//tink/subtle",
         "@com_google_absl//absl/memory",
         "@com_google_absl//absl/status",
