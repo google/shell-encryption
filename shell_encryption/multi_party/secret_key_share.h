@@ -45,9 +45,17 @@ class SecretKeyShare {
 
   // Returns the partial decryption contribution from this secret key share
   // holder, for a ciphertext whose "a" component is given.
+  //
+  // Pass a wider `FloodInteger` (such as `absl::uint128`) when `s_flood`
+  // reaches or exceeds
+  // `DiscreteGaussianSampler<Integer>::MaxStandardDeviation()` (e.g., for
+  // composite RNS moduli). `FloodInteger` must be an unsigned integer type
+  // supported by `DiscreteGaussianSampler` whose width is at least and a
+  // multiple of the width of `Integer`.
+  template <typename FloodInteger = Integer>
   absl::StatusOr<RnsPolynomial<ModularInt>> PartialDecrypt(
       const RnsPolynomial<ModularInt>& ciphertext_component_a, double s_flood,
-      const DiscreteGaussianSampler<Integer>* dg_sampler, SecurePrng* prng,
+      const DiscreteGaussianSampler<FloodInteger>* dg_sampler, SecurePrng* prng,
       RnsPolynomial<ModularInt>* error_flood,
       RnsPolynomial<ModularInt>* wrap_around) const;
 

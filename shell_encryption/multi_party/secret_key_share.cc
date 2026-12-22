@@ -55,10 +55,11 @@ absl::StatusOr<SecretKeyShare<ModularInt>> SecretKeyShare<ModularInt>::Sample(
 }
 
 template <typename ModularInt>
+template <typename FloodInteger>
 absl::StatusOr<RnsPolynomial<ModularInt>>
 SecretKeyShare<ModularInt>::PartialDecrypt(
     const RnsPolynomial<ModularInt>& ciphertext_component_a, double s_flood,
-    const DiscreteGaussianSampler<Integer>* dg_sampler, SecurePrng* prng,
+    const DiscreteGaussianSampler<FloodInteger>* dg_sampler, SecurePrng* prng,
     RnsPolynomial<ModularInt>* error_flood,
     RnsPolynomial<ModularInt>* wrap_around) const {
   if (dg_sampler == nullptr) {
@@ -70,8 +71,8 @@ SecretKeyShare<ModularInt>::PartialDecrypt(
 
   // Sample e_flood.
   RLWE_ASSIGN_OR_RETURN(RnsPolynomial<ModularInt> d,
-                        SampleDiscreteGaussian<ModularInt>(
-                            LogN(), s_flood, moduli_, dg_sampler, prng));
+                        (SampleDiscreteGaussian<ModularInt, FloodInteger>(
+                            LogN(), s_flood, moduli_, dg_sampler, prng)));
   if (error_flood != nullptr) {
     *error_flood = d;
   }
@@ -108,6 +109,36 @@ template class SecretKeyShare<MontgomeryInt<absl::uint128>>;
 #ifdef ABSL_HAVE_INTRINSIC_INT128
 template class SecretKeyShare<MontgomeryInt<unsigned __int128>>;
 #endif
+
+// Explicitly instantiate `PartialDecrypt` for every `DiscreteGaussianSampler`
+// integer type at least as wide as `ModularInt::Int`.
+#define RLWE_INSTANTIATE_PARTIAL_DECRYPT(INTEGER, FLOOD_INTEGER)         \
+  template absl::StatusOr<RnsPolynomial<MontgomeryInt<INTEGER>>>         \
+  SecretKeyShare<MontgomeryInt<INTEGER>>::PartialDecrypt<FLOOD_INTEGER>( \
+      const RnsPolynomial<MontgomeryInt<INTEGER>>&, double,              \
+      const DiscreteGaussianSampler<FLOOD_INTEGER>*, SecurePrng*,        \
+      RnsPolynomial<MontgomeryInt<INTEGER>>*,                            \
+      RnsPolynomial<MontgomeryInt<INTEGER>>*) const
+
+// All valid pairs of `SecretKeyShare` (above) and `DiscreteGaussianSampler`
+// types (`Uint16` is narrower than `Uint32`, so excluded).
+RLWE_INSTANTIATE_PARTIAL_DECRYPT(Uint32, Uint32);
+RLWE_INSTANTIATE_PARTIAL_DECRYPT(Uint32, Uint64);
+RLWE_INSTANTIATE_PARTIAL_DECRYPT(Uint32, absl::uint128);
+RLWE_INSTANTIATE_PARTIAL_DECRYPT(Uint64, Uint64);
+RLWE_INSTANTIATE_PARTIAL_DECRYPT(Uint64, absl::uint128);
+RLWE_INSTANTIATE_PARTIAL_DECRYPT(absl::uint128, absl::uint128);
+#ifdef ABSL_HAVE_INTRINSIC_INT128
+// `unsigned __int128` (`Uint128`) is distinct from `absl::uint128` (above), so
+// include `unsigned __int128` and both cross pairs to avoid linker errors.
+RLWE_INSTANTIATE_PARTIAL_DECRYPT(Uint32, unsigned __int128);
+RLWE_INSTANTIATE_PARTIAL_DECRYPT(Uint64, unsigned __int128);
+RLWE_INSTANTIATE_PARTIAL_DECRYPT(absl::uint128, unsigned __int128);
+RLWE_INSTANTIATE_PARTIAL_DECRYPT(unsigned __int128, absl::uint128);
+RLWE_INSTANTIATE_PARTIAL_DECRYPT(unsigned __int128, unsigned __int128);
+#endif
+
+#undef RLWE_INSTANTIATE_PARTIAL_DECRYPT
 
 }  // namespace multi_party
 }  // namespace rlwe

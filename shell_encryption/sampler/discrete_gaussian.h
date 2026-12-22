@@ -16,6 +16,7 @@
 #ifndef RLWE_SAMPLER_DISCRETE_GAUSSIAN_H_
 #define RLWE_SAMPLER_DISCRETE_GAUSSIAN_H_
 
+#include <cmath>
 #include <limits>
 #include <memory>
 #include <tuple>
@@ -65,6 +66,17 @@ class DiscreteGaussianSampler {
   // numbers.
   static constexpr Integer kNegativeThreshold =
       std::numeric_limits<Integer>::max() >> 1;
+
+  // Returns the exclusive upper bound on `s` such that
+  // `[+/- kTailBoundMultiplier * s]` fits in `Integer` without wrapping
+  // across `kNegativeThreshold`.
+  //
+  // Currently advisory: this bound is not yet enforced, and does not account
+  // for internal rounding in `Create` or `SampleWithIterations`.
+  static double MaxStandardDeviation() {
+    constexpr int kMaxSignedBits = 8 * sizeof(Integer) - 1;
+    return std::ldexp(1.0, kMaxSignedBits) / kTailBoundMultiplier;
+  }
 
   // Factory function that returns a sampler for a discrete Gaussian with the
   // given standard deviation `s`.

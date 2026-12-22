@@ -20,8 +20,10 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/log/check.h"
+#include "absl/numeric/int128.h"
 #include "absl/status/status.h"
 #include "shell_encryption/multi_party/testing/parameters.h"
+#include "shell_encryption/rns/error_distribution.h"
 #include "shell_encryption/rns/rns_context.h"
 #include "shell_encryption/rns/rns_modulus.h"
 #include "shell_encryption/rns/rns_polynomial.h"
@@ -88,9 +90,9 @@ TEST_F(SecretKeyShareNegativeTest, PartialDecryptFailsIfGaussianSamplerIsNull) {
                            this->rns_context_.get(), this->prng_.get()));
   ASSERT_OK_AND_ASSIGN(auto ct, RnsPolynomial<ModularInt32>::CreateZero(
                                     this->rns_context_->LogN(), this->moduli_));
-  EXPECT_THAT(secret_key_share.PartialDecrypt(
-                  ct, kSFlood, /*dg_sampler=*/nullptr, this->prng_.get(), /*error_flood=*/nullptr,
-                  /*wraparound=*/nullptr),
+  EXPECT_THAT(secret_key_share.PartialDecrypt<ModularInt32::Int>(
+                  ct, kSFlood, /*dg_sampler=*/nullptr, this->prng_.get(),
+                  /*error_flood=*/nullptr, /*wrap_around=*/nullptr),
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("`dg_sampler` must not be null")));
 }
@@ -124,6 +126,47 @@ TYPED_TEST(SecretKeyShareTest, SampleSuccess) {
   const RnsPolynomial<TypeParam>& s = secret_key_share.Key();
   EXPECT_EQ(s.NumCoeffs(), 1 << this->rns_context_->LogN());
   EXPECT_EQ(s.NumModuli(), this->rns_context_->NumMainPrimeModuli());
+}
+
+TYPED_TEST(SecretKeyShareTest,
+           PartialDecryptForwardsUint128SamplerAndAddsFloodingError) {
+  // Exceeds `DiscreteGaussianSampler<Uint64>::MaxStandardDeviation()` (2^60).
+  constexpr double kLargeSFlood = 1e20;
+  ASSERT_OK_AND_ASSIGN(auto secret_key_share,
+                       SecretKeyShare<TypeParam>::Sample(
+                           this->rns_context_.get(), this->prng_.get()));
+  ASSERT_OK_AND_ASSIGN(auto ct_a, RnsPolynomial<TypeParam>::SampleUniform(
+                                      this->rns_context_->LogN(),
+                                      this->prng_.get(), this->moduli_));
+  ASSERT_OK_AND_ASSIGN(
+      auto dg_sampler_u128,
+      DiscreteGaussianSampler<absl::uint128>::CreateGeneric(kSBase));
+  auto error_flood = RnsPolynomial<TypeParam>::CreateEmpty();
+  auto wrap_around = RnsPolynomial<TypeParam>::CreateEmpty();
+
+  // Use identically seeded PRNGs to confirm `PartialDecrypt` forwards the wide
+  // sampler directly to `SampleDiscreteGaussian`.
+  Prng flood_prng(0);
+  Prng expected_prng(0);
+  ASSERT_OK_AND_ASSIGN(auto pd, secret_key_share.PartialDecrypt(
+                                    ct_a, kLargeSFlood, dg_sampler_u128.get(),
+                                    &flood_prng, &error_flood, &wrap_around));
+  ASSERT_OK_AND_ASSIGN(
+      auto expected_error_flood,
+      (SampleDiscreteGaussian<TypeParam, absl::uint128>(
+          this->rns_context_->LogN(), kLargeSFlood, this->moduli_,
+          dg_sampler_u128.get(), &expected_prng)));
+  EXPECT_EQ(error_flood, expected_error_flood);
+  EXPECT_EQ(wrap_around.NumCoeffs(), 1 << this->rns_context_->LogN());
+  EXPECT_EQ(wrap_around.NumModuli(), this->rns_context_->NumMainPrimeModuli());
+
+  // Verify pd == ct_a * s + error_flood in NTT form.
+  ASSERT_OK_AND_ASSIGN(auto expected_pd,
+                       ct_a.Mul(secret_key_share.Key(), this->moduli_));
+  RnsPolynomial<TypeParam> error_flood_ntt = error_flood;
+  ASSERT_OK(error_flood_ntt.ConvertToNttForm(this->moduli_));
+  ASSERT_OK(expected_pd.AddInPlace(error_flood_ntt, this->moduli_));
+  EXPECT_EQ(pd, expected_pd);
 }
 
 }  // namespace

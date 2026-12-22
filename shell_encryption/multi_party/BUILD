@@ -107,6 +107,7 @@ cc_test(
     deps = [
         ":secret_key_share",
         "//shell_encryption/multi_party/testing:parameters",
+        "//shell_encryption/rns:error_distribution",
         "//shell_encryption/rns:rns_context",
         "//shell_encryption/rns:rns_modulus",
         "//shell_encryption/rns:rns_polynomial",
@@ -116,6 +117,7 @@ cc_test(
         "//shell_encryption/testing:testing_prng",
         "@com_github_google_googletest//:gtest_main",
         "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/numeric:int128",
         "@com_google_absl//absl/status",
     ],
 )
@@ -247,11 +249,9 @@ cc_test(
         ":public_parameter",
         ":recovery",
         ":secret_key_share",
+        "//shell_encryption:integral_types",
         "//shell_encryption/multi_party/testing:parameters",
-        "//shell_encryption/prng:single_thread_chacha_prng",
-        "//shell_encryption/prng:single_thread_hkdf_prng",
         "//shell_encryption/rns:coefficient_encoder",
-        "//shell_encryption/rns:rns_bfv_ciphertext",
         "//shell_encryption/rns:rns_context",
         "//shell_encryption/rns:rns_error_params",
         "//shell_encryption/rns:rns_modulus",

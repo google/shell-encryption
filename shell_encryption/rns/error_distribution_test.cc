@@ -16,8 +16,10 @@
 #include "shell_encryption/rns/error_distribution.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -25,9 +27,14 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/log/check.h"
+#include "absl/numeric/int128.h"
 #include "absl/status/status.h"
 #include "absl/strings/string_view.h"
+#include "shell_encryption/constants.h"
+#include "shell_encryption/integral_types.h"
+#include "shell_encryption/montgomery.h"
 #include "shell_encryption/prng/single_thread_hkdf_prng.h"
+#include "shell_encryption/rns/crt_interpolation.h"
 #include "shell_encryption/rns/rns_context.h"
 #include "shell_encryption/rns/rns_modulus.h"
 #include "shell_encryption/rns/rns_polynomial.h"
@@ -270,16 +277,31 @@ TYPED_TEST(ErrorDistributionTest, SampleDiscreteGaussianFailsIfModuliIsEmpty) {
 
 TYPED_TEST(ErrorDistributionTest, SampleDiscreteGaussianFailsIfSamplerIsNull) {
   int log_n = this->rns_context_->LogN();
-  EXPECT_THAT(SampleDiscreteGaussian<TypeParam>(
+  EXPECT_THAT((SampleDiscreteGaussian<TypeParam, typename TypeParam::Int>(
                   log_n, kBaseGaussianS, this->moduli_, /*dg_sampler=*/nullptr,
-                  this->prng_.get()),
+                  this->prng_.get())),
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("`dg_sampler` must not be null")));
   EXPECT_THAT(
-      SampleDiscreteGaussian<TypeParam>(
-          log_n, this->moduli_, /*dg_sampler=*/nullptr, this->prng_.get()),
+      (SampleDiscreteGaussian<TypeParam, typename TypeParam::Int>(
+          log_n, this->moduli_, /*dg_sampler=*/nullptr, this->prng_.get())),
       StatusIs(absl::StatusCode::kInvalidArgument,
                HasSubstr("`dg_sampler` must not be null")));
+}
+
+TYPED_TEST(ErrorDistributionTest, SampleDiscreteGaussianFailsIfPrngIsNull) {
+  this->SetUpGaussianSampler();
+  int log_n = this->rns_context_->LogN();
+  EXPECT_THAT(SampleDiscreteGaussian<TypeParam>(
+                  log_n, kBaseGaussianS, this->moduli_, this->dg_sampler_.get(),
+                  /*prng=*/nullptr),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("`prng` must not be null")));
+  EXPECT_THAT(SampleDiscreteGaussian<TypeParam>(log_n, this->moduli_,
+                                                this->dg_sampler_.get(),
+                                                /*prng=*/nullptr),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("`prng` must not be null")));
 }
 
 TYPED_TEST(ErrorDistributionTest,
@@ -349,6 +371,180 @@ TYPED_TEST(ErrorDistributionTest,
   EXPECT_LT(*e_coeff_max, coeff_max_bound);
   EXPECT_GT(*e_coeff_min, -coeff_max_bound);
   EXPECT_LT(*e_coeff_min, 0);
+}
+
+template <typename ModularInt, typename SamplerInteger>
+void VerifyReduceSignedSampleModPrimeCases(typename ModularInt::Int q) {
+  using Integer = typename ModularInt::Int;
+  ASSERT_OK_AND_ASSIGN(auto mod_params, ModularInt::Params::Create(q));
+  const SamplerInteger q_sampler = static_cast<SamplerInteger>(q);
+  const SamplerInteger max_pos =
+      DiscreteGaussianSampler<SamplerInteger>::kNegativeThreshold;
+  const SamplerInteger min_neg = static_cast<SamplerInteger>(max_pos + 1);
+  // `sizeof(SamplerInteger) >= sizeof(Integer)` and
+  // `q < 2^(8 * sizeof(Integer) - 2)`.
+  ASSERT_LE(q_sampler, max_pos);
+
+  auto expected_mod = [q](SamplerInteger coeff) -> Integer {
+    const absl::uint128 q_wide = static_cast<absl::uint128>(q);
+    if (coeff > DiscreteGaussianSampler<SamplerInteger>::kNegativeThreshold) {
+      const SamplerInteger abs_coeff =
+          static_cast<SamplerInteger>(SamplerInteger{0} - coeff);
+      const Integer rem =
+          static_cast<Integer>(static_cast<absl::uint128>(abs_coeff) % q_wide);
+      return rem == 0 ? 0 : static_cast<Integer>(q - rem);
+    }
+    return static_cast<Integer>(static_cast<absl::uint128>(coeff) % q_wide);
+  };
+
+  std::vector<SamplerInteger> values = {
+      SamplerInteger{0},
+      SamplerInteger{1},
+      SamplerInteger{42},
+      static_cast<SamplerInteger>(SamplerInteger{0} - SamplerInteger{1}),
+      static_cast<SamplerInteger>(SamplerInteger{0} - SamplerInteger{42}),
+      q_sampler,
+      static_cast<SamplerInteger>(SamplerInteger{0} - q_sampler),
+      max_pos,
+      min_neg,
+  };
+  if constexpr (sizeof(SamplerInteger) > sizeof(Integer)) {
+    constexpr int kIntBits = sizeof(Integer) * 8;
+    // Since `q < 2^(kIntBits - 2)`, `big_mult + 12345 < 2^(2 * kIntBits - 1)`
+    // stays positive without wrapping even for 62-bit `kModulus62`.
+    const SamplerInteger big_mult = static_cast<SamplerInteger>(
+        (SamplerInteger{1} << (kIntBits + 1)) * q_sampler);
+    values.push_back(big_mult);
+    values.push_back(static_cast<SamplerInteger>(SamplerInteger{0} - big_mult));
+    values.push_back(static_cast<SamplerInteger>(big_mult + 12345));
+    values.push_back(static_cast<SamplerInteger>(
+        SamplerInteger{0} - static_cast<SamplerInteger>(big_mult + 12345)));
+    // Exercise values crossing a multiple of `q` (residues `q - 1`, `0`, and
+    // `r_mod_q - 1`) and the largest `BarrettReduceBigInt` input
+    // `(q - 1) * 2^kIntBits + (2^kIntBits - 1)`.
+    const SamplerInteger radix = SamplerInteger{1} << kIntBits;
+    const Integer r_mod_q = static_cast<Integer>(
+        (absl::uint128{1} << kIntBits) % static_cast<absl::uint128>(q));
+    values.push_back(static_cast<SamplerInteger>(radix + (q - r_mod_q - 1)));
+    values.push_back(static_cast<SamplerInteger>(radix + (q - r_mod_q)));
+    values.push_back(static_cast<SamplerInteger>(radix + (q - 1)));
+    const SamplerInteger max_horner_input = static_cast<SamplerInteger>(
+        ((q_sampler - 1) << kIntBits) |
+        static_cast<SamplerInteger>(std::numeric_limits<Integer>::max()));
+    values.push_back(max_horner_input);
+    values.push_back(
+        static_cast<SamplerInteger>(SamplerInteger{0} - max_horner_input));
+  }
+
+  for (SamplerInteger coeff : values) {
+    const Integer actual =
+        internal::ReduceSignedSampleModPrime<ModularInt, SamplerInteger>(
+            coeff, *mod_params);
+    EXPECT_LT(actual, q) << "coeff=" << coeff;
+    EXPECT_EQ(actual, expected_mod(coeff)) << "coeff=" << coeff;
+  }
+}
+
+TEST(ReduceSignedSampleModPrimeTest, HandlesWiderAndEqualSamplerWidths) {
+  // Wider sampler than modulus integer (multi-chunk Barrett Horner path).
+  VerifyReduceSignedSampleModPrimeCases<MontgomeryInt<Uint64>, absl::uint128>(
+      kModulus62);
+  VerifyReduceSignedSampleModPrimeCases<MontgomeryInt<Uint32>, absl::uint128>(
+      testing::kModulus60Q0);
+  VerifyReduceSignedSampleModPrimeCases<MontgomeryInt<Uint16>, absl::uint128>(
+      testing::kModulus29Q0);
+  VerifyReduceSignedSampleModPrimeCases<MontgomeryInt<Uint32>, Uint64>(
+      testing::kModulus60Q0);
+
+  // Equal widths (single-chunk `BarrettReduce` path).
+  VerifyReduceSignedSampleModPrimeCases<MontgomeryInt<absl::uint128>,
+                                        absl::uint128>(kModulus80);
+  VerifyReduceSignedSampleModPrimeCases<MontgomeryInt<Uint64>, Uint64>(
+      kModulus62);
+  VerifyReduceSignedSampleModPrimeCases<MontgomeryInt<Uint32>, Uint32>(
+      testing::kModulus60Q0);
+  VerifyReduceSignedSampleModPrimeCases<MontgomeryInt<Uint16>, Uint16>(
+      testing::kModulus29Q0);
+}
+
+using SampleDiscreteGaussianWideTest =
+    ErrorDistributionTest<testing::ModularInt64>;
+
+TEST_F(SampleDiscreteGaussianWideTest,
+       SupportsUint128SamplerForUint64ModuliAbove64BitFloodingS) {
+  using ModularInt64 = testing::ModularInt64;
+  // Exceeds `Uint64`'s 2^60 limit while keeping 8 * kFloodS (~2^69.4) well
+  // below Q / 2 (~2^89) for `testing::GetRnsParameters<ModularInt64>()`.
+  constexpr double kFloodS = 1e20;
+  ASSERT_OK_AND_ASSIGN(
+      auto sampler_u128,
+      DiscreteGaussianSampler<absl::uint128>::CreateGeneric(kBaseGaussianS));
+  ASSERT_OK_AND_ASSIGN(RnsPolynomial<ModularInt64> poly,
+                       (SampleDiscreteGaussian<ModularInt64, absl::uint128>(
+                           this->rns_context_->LogN(), kFloodS, this->moduli_,
+                           sampler_u128.get(), this->prng_.get())));
+  ASSERT_EQ(poly.NumModuli(), this->moduli_.size());
+  ASSERT_EQ(poly.NumCoeffs(), 1 << this->rns_context_->LogN());
+
+  // CRT-reconstruct coefficients modulo Q (~2^90; Q * max(q_i) < 2^120 fits in
+  // `absl::uint128`) to verify unwrapped 128-bit magnitudes.
+  auto modulus_hats =
+      RnsModulusComplements<ModularInt64, absl::uint128>(this->moduli_);
+  ASSERT_OK_AND_ASSIGN(
+      auto crt_factors,
+      this->rns_context_->MainPrimeModulusCrtFactors(
+          /*level=*/static_cast<int>(this->moduli_.size()) - 1));
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<absl::uint128> coeffs_q,
+      (CrtInterpolation<ModularInt64, absl::uint128>(
+          poly.Coeffs(), this->moduli_, modulus_hats, crt_factors)));
+
+  const absl::uint128 q = testing::CompositeModulus<Uint64>::Value();
+  const absl::uint128 q_half = q >> 1;
+  const absl::uint128 u64_signed_max = (absl::uint128{1} << 63) - 1;
+  const absl::uint128 tail_bound = static_cast<absl::uint128>(std::ceil(
+      DiscreteGaussianSampler<absl::uint128>::kTailBoundMultiplier * kFloodS));
+
+  int count_above_63_bits = 0;
+  for (const absl::uint128 c : coeffs_q) {
+    const absl::uint128 abs_c = (c > q_half) ? (q - c) : c;
+    EXPECT_LT(abs_c, tail_bound);
+    if (abs_c > u64_signed_max) {
+      ++count_above_63_bits;
+    }
+  }
+  // For N(0, (1e20)^2), Pr[|X| > 2^63 - 1] is about 92.65%.
+  EXPECT_GT(count_above_63_bits, poly.NumCoeffs() * 8 / 10);
+}
+
+TEST_F(SampleDiscreteGaussianWideTest,
+       BaseOverloadSupportsWiderSamplerInteger) {
+  using ModularInt64 = testing::ModularInt64;
+  ASSERT_OK_AND_ASSIGN(
+      auto sampler_u128,
+      DiscreteGaussianSampler<absl::uint128>::Create(kBaseGaussianS));
+  ASSERT_OK_AND_ASSIGN(RnsPolynomial<ModularInt64> poly,
+                       SampleDiscreteGaussian<ModularInt64>(
+                           this->rns_context_->LogN(), this->moduli_,
+                           sampler_u128.get(), this->prng_.get()));
+  ASSERT_EQ(poly.NumModuli(), this->moduli_.size());
+  ASSERT_EQ(poly.NumCoeffs(), 1 << this->rns_context_->LogN());
+
+  std::vector<int32_t> coeffs_q0 = this->ConvertToSignedIntegerValues(
+      poly.Coeffs()[0], this->moduli_[0]->ModParams());
+  for (int i = 1; i < this->moduli_.size(); ++i) {
+    EXPECT_EQ(coeffs_q0, this->ConvertToSignedIntegerValues(
+                             poly.Coeffs()[i], this->moduli_[i]->ModParams()));
+  }
+  auto [coeff_min, coeff_max] =
+      std::minmax_element(coeffs_q0.begin(), coeffs_q0.end());
+  const int32_t max_bound = static_cast<int32_t>(
+      std::ceil(DiscreteGaussianSampler<absl::uint128>::kTailBoundMultiplier *
+                kBaseGaussianS));
+  EXPECT_GT(*coeff_max, 0);
+  EXPECT_LT(*coeff_max, max_bound);
+  EXPECT_GT(*coeff_min, -max_bound);
+  EXPECT_LT(*coeff_min, 0);
 }
 
 }  // namespace

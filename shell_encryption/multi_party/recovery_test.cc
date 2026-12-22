@@ -24,6 +24,7 @@
 #include <gtest/gtest.h>
 #include "absl/log/check.h"
 #include "absl/status/status.h"
+#include "shell_encryption/integral_types.h"
 #include "shell_encryption/multi_party/public_key.h"
 #include "shell_encryption/multi_party/public_key_share.h"
 #include "shell_encryption/multi_party/public_parameter.h"
@@ -161,11 +162,14 @@ TYPED_TEST(RecoverTest, RecoverSucceeds) {
                          this->error_params_.get(), this->prng_.get()));
   ASSERT_OK_AND_ASSIGN(auto ciphertext, ciphertext0 + ciphertext1);
 
-  // Let all secret key share holders do partial decryption.
+  // Let all secret key share holders do partial decryption. Use a `Uint64`
+  // sampler because `s_flood` (1.0e10) for the `Uint32` test parameters
+  // exceeds `DiscreteGaussianSampler<Uint32>::MaxStandardDeviation()`, while
+  // both test parameter sets fit in `Uint64`.
   ASSERT_OK_AND_ASSIGN(auto component_b, ciphertext.Component(0));
   ASSERT_OK_AND_ASSIGN(auto component_a, ciphertext.Component(1));
   ASSERT_OK_AND_ASSIGN(auto dg_sampler,
-                       DiscreteGaussianSampler<Integer>::Create(kSBase));
+                       DiscreteGaussianSampler<Uint64>::Create(kSBase));
   double s_flood = this->params_->s_flood;
   std::vector<RnsPolynomial<TypeParam>> partial_decryptions;
   partial_decryptions.reserve(kNumParties);

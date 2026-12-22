@@ -89,6 +89,17 @@ TEST(DiscreteGaussianSampler, NumIterationsFailsIfSIsTooSmall) {
                        HasSubstr("`s` must be at least the base s")));
 }
 
+TEST(DiscreteGaussianSampler, MaxStandardDeviationMatchesIntegerWidth) {
+  EXPECT_EQ(DiscreteGaussianSampler<Uint16>::MaxStandardDeviation(),
+            std::ldexp(1.0, 12));
+  EXPECT_EQ(DiscreteGaussianSampler<Uint32>::MaxStandardDeviation(),
+            std::ldexp(1.0, 28));
+  EXPECT_EQ(DiscreteGaussianSampler<Uint64>::MaxStandardDeviation(),
+            std::ldexp(1.0, 60));
+  EXPECT_EQ(DiscreteGaussianSampler<absl::uint128>::MaxStandardDeviation(),
+            std::ldexp(1.0, 124));
+}
+
 template <typename Integer>
 class DiscreteGaussianSamplerTest : public ::testing::Test {};
 TYPED_TEST_SUITE(DiscreteGaussianSamplerTest, TestTypes);
