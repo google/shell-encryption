@@ -71,8 +71,10 @@ class DiscreteGaussianSampler {
   // `[+/- kTailBoundMultiplier * s]` fits in `Integer` without wrapping
   // across `kNegativeThreshold`.
   //
-  // Currently advisory: this bound is not yet enforced, and does not account
-  // for internal rounding in `Create` or `SampleWithIterations`.
+  // Enforced by `NumIterations`, `Sample(s, prng)`, and `SampleWithIterations`
+  // (not `Create`, `CreateGeneric`, or base `Sample(prng)`). Because
+  // convolution rounds up, both `s` and the resulting effective standard
+  // deviation must be below this bound.
   static double MaxStandardDeviation() {
     constexpr int kMaxSignedBits = 8 * sizeof(Integer) - 1;
     return std::ldexp(1.0, kMaxSignedBits) / kTailBoundMultiplier;
@@ -98,7 +100,9 @@ class DiscreteGaussianSampler {
   // and standard deviation `s`, where the randomness is drawn using the secure
   // pseudorandom generator `prng`. The return value represents negative number
   // if it is larger than `kNegativeThreshold`.
-  // Note: 1) `s` must be at least `s_base`.
+  // Note: 1) `s` must be finite and at least `s_base`, and both `s` and the
+  //          effective standard deviation after rounding the final convolution
+  //          multiplier up must be less than `MaxStandardDeviation()`.
   //       2) If `s_base` < sqrt(2) * kSmoothingParameter, then the samples may
   //          not follow the desired distribution.
   absl::StatusOr<Integer> Sample(double s, SecurePrng& prng) const {
@@ -116,12 +120,13 @@ class DiscreteGaussianSampler {
   // As in `Sample`, the randomness is supplied from the secure pseudorandom
   // generator `prng`, and the return value represents negative number if it is
   // larger than `kNegativeThreshold`.
-  // Note: `s` must be at least `s_base`.
+  // Note: `s` must satisfy the same bounds as `Sample`.
   absl::StatusOr<Integer> SampleWithIterations(double s, int num_iterations,
                                                SecurePrng& prng) const;
 
   // Returns the number of iterations needed to combine samples from the base
-  // distribution to obtain a sample with the standard deviation `s`.
+  // distribution to obtain a sample with the standard deviation `s`. Validates
+  // the same bounds on `s` as `Sample`.
   absl::StatusOr<int> NumIterations(double s) const;
 
   // Returns the base Gaussian parameter.

@@ -49,6 +49,37 @@ inline size_t FindInCdt(const std::vector<Uint64>& cdt, Uint64 u) {
   return index;
 }
 
+template <typename Integer>
+absl::Status ValidateStandardDeviationRange(double s, double s_base) {
+  if (!std::isfinite(s)) {
+    return absl::InvalidArgumentError("`s` must be finite.");
+  }
+  if (s < s_base) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("`s` must be at least the base s parameter ", s_base));
+  }
+  const double max_s = DiscreteGaussianSampler<Integer>::MaxStandardDeviation();
+  if (s >= max_s) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("`s` (", s, ") must be less than MaxStandardDeviation() (",
+                     max_s, ")."));
+  }
+  return absl::OkStatus();
+}
+
+template <typename Integer>
+absl::Status ValidateEffectiveStandardDeviation(double s, double s_i,
+                                                double z) {
+  const double max_s = DiscreteGaussianSampler<Integer>::MaxStandardDeviation();
+  const double s_actual = s_i * std::hypot(z, z - 1.0);
+  if (!std::isfinite(s_actual) || s_actual >= max_s) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Effective standard deviation ", s_actual, " for `s` (", s,
+        ") must be less than MaxStandardDeviation() (", max_s, ")."));
+  }
+  return absl::OkStatus();
+}
+
 }  // namespace
 
 template <typename Integer>
@@ -96,10 +127,7 @@ DiscreteGaussianSampler<Integer>::CreateGeneric(double s_base) {
 template <typename Integer>
 absl::StatusOr<Integer> DiscreteGaussianSampler<Integer>::SampleWithIterations(
     double s, int num_iterations, SecurePrng& prng) const {
-  if (s < s_base_) {
-    return absl::InvalidArgumentError(
-        absl::StrCat("`s` must be at least the base s parameter ", s_base_));
-  }
+  RLWE_RETURN_IF_ERROR(ValidateStandardDeviationRange<Integer>(s, s_base_));
   if (num_iterations < 0) {
     return absl::InvalidArgumentError("`num_iterations` must be non-negative.");
   }
@@ -121,6 +149,7 @@ absl::StatusOr<Integer> DiscreteGaussianSampler<Integer>::SampleWithIterations(
   // We have t > 1 and z > 1 as s > s_i by assumption.
   double t = s / s_i;
   double z = std::ceil((std::sqrt(2 * t * t - 1) + 1) / 2);
+  RLWE_RETURN_IF_ERROR(ValidateEffectiveStandardDeviation<Integer>(s, s_i, z));
   Integer y1 = static_cast<Integer>(z) * x1;
   Integer y2 = static_cast<Integer>(z - 1) * x2;
   Integer sample = y1 + y2;
@@ -143,10 +172,7 @@ absl::StatusOr<Integer> DiscreteGaussianSampler<Integer>::Sample(
 template <typename Integer>
 absl::StatusOr<int> DiscreteGaussianSampler<Integer>::NumIterations(
     double s) const {
-  if (s < s_base_) {
-    return absl::InvalidArgumentError(
-        absl::StrCat("`s` must be at least the base s parameter ", s_base_));
-  }
+  RLWE_RETURN_IF_ERROR(ValidateStandardDeviationRange<Integer>(s, s_base_));
 
   // Find the largest i such that s_i < s, where
   // z_i = floor(s_{i-1} / sqrt(2) * kSmoothParameter),
@@ -154,14 +180,23 @@ absl::StatusOr<int> DiscreteGaussianSampler<Integer>::NumIterations(
   // s_0 = s_base.
   double denum = std::sqrt(2) * kSmoothingParameter;
   double s_curr = s_base_;
+  double s_prev = s_base_;
   int i = 0;
   for (; s_curr <= s; ++i) {
+    s_prev = s_curr;
     double z = std::floor(s_curr / denum);
     double t0 = std::max((z - 1) * (z - 1), 1.0);
     double t1 = z * z;
     s_curr *= std::sqrt(t0 + t1);
   }
-  return i - 1;
+  int num_iterations = i - 1;
+  if (num_iterations > 0) {
+    double t = s / s_prev;
+    double z = std::ceil((std::sqrt(2 * t * t - 1) + 1) / 2);
+    RLWE_RETURN_IF_ERROR(
+        ValidateEffectiveStandardDeviation<Integer>(s, s_prev, z));
+  }
+  return num_iterations;
 }
 
 template <typename Integer>

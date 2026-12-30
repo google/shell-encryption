@@ -16,6 +16,7 @@
 #include "shell_encryption/sampler/discrete_gaussian.h"
 
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -35,8 +36,11 @@ using ::testing::HasSubstr;
 using testing::StatusIs;
 #ifdef ABSL_HAVE_INTRINSIC_INT128
 using TestTypes = ::testing::Types<Uint64, absl::uint128, unsigned __int128>;
+using AllIntegerTypes =
+    ::testing::Types<Uint16, Uint32, Uint64, absl::uint128, unsigned __int128>;
 #else
 using TestTypes = ::testing::Types<Uint64, absl::uint128>;
+using AllIntegerTypes = ::testing::Types<Uint16, Uint32, Uint64, absl::uint128>;
 #endif
 
 // Gaussian parameter of the base sampler.
@@ -98,6 +102,82 @@ TEST(DiscreteGaussianSampler, MaxStandardDeviationMatchesIntegerWidth) {
             std::ldexp(1.0, 60));
   EXPECT_EQ(DiscreteGaussianSampler<absl::uint128>::MaxStandardDeviation(),
             std::ldexp(1.0, 124));
+}
+
+template <typename Integer>
+class DiscreteGaussianSamplerAllWidthsTest : public ::testing::Test {};
+TYPED_TEST_SUITE(DiscreteGaussianSamplerAllWidthsTest, AllIntegerTypes);
+
+TYPED_TEST(DiscreteGaussianSamplerAllWidthsTest,
+           RejectsNonFiniteAndOutOfRangeStandardDeviation) {
+  using DGSampler = DiscreteGaussianSampler<TypeParam>;
+  ASSERT_OK_AND_ASSIGN(auto sampler, DGSampler::CreateGeneric(kBaseS));
+  testing::TestingPrng prng(0);
+  for (double s : {std::numeric_limits<double>::quiet_NaN(),
+                   std::numeric_limits<double>::infinity(),
+                   -std::numeric_limits<double>::infinity(), -1.0}) {
+    SCOPED_TRACE(s);
+    EXPECT_THAT(sampler->NumIterations(s),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+    EXPECT_THAT(sampler->SampleWithIterations(s, /*num_iterations=*/0, prng),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+  // 32 * max_s = 2^(8 * sizeof(TypeParam) + 1) also exceeds the full unsigned
+  // width of TypeParam.
+  const double max_s = DGSampler::MaxStandardDeviation();
+  for (double s : {max_s, 32.0 * max_s}) {
+    SCOPED_TRACE(s);
+    EXPECT_THAT(sampler->NumIterations(s),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("MaxStandardDeviation")));
+    EXPECT_THAT(sampler->Sample(s, prng),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("MaxStandardDeviation")));
+    EXPECT_THAT(sampler->SampleWithIterations(s, /*num_iterations=*/0, prng),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("MaxStandardDeviation")));
+  }
+}
+
+TEST(DiscreteGaussianSampler, RejectsEffectiveStandardDeviationOvershoot) {
+  testing::TestingPrng prng(0);
+
+  // Uint16 (max = 4096, s_base = 12.8, s_3 ~= 259.18):
+  // s = 3852 -> z = 11, s_actual ~= 3852.99 < 4096 (accepted).
+  // s = 3853 -> z = 12, s_actual ~= 4219.15 >= 4096 (rejected).
+  ASSERT_OK_AND_ASSIGN(auto u16_sampler,
+                       DiscreteGaussianSampler<Uint16>::CreateGeneric(kBaseS));
+  ASSERT_OK_AND_ASSIGN(int u16_iters, u16_sampler->NumIterations(3852.0));
+  EXPECT_EQ(u16_iters, 3);
+  EXPECT_OK(u16_sampler->Sample(3852.0, prng));
+  EXPECT_OK(u16_sampler->SampleWithIterations(3852.0, 3, prng));
+  EXPECT_THAT(u16_sampler->NumIterations(3853.0),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Effective standard deviation")));
+  EXPECT_THAT(u16_sampler->Sample(3853.0, prng),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Effective standard deviation")));
+  EXPECT_THAT(u16_sampler->SampleWithIterations(3853.0, 3, prng),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Effective standard deviation")));
+  // Oversized num_iterations makes s_i > sqrt(2) * s so z = NaN; rejected
+  // before casting z to Integer.
+  EXPECT_THAT(
+      u16_sampler->SampleWithIterations(kBaseS, /*num_iterations=*/2, prng),
+      StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // absl::uint128 (max = 2^124 ~= 2.13e37, s_base = 1024, s_4 ~= 1.684e37):
+  // s = 1.7e37 < 2^124 overshoots to sqrt(5) * s_4 ~= 3.77e37 >= 2^124.
+  ASSERT_OK_AND_ASSIGN(
+      auto u128_sampler,
+      DiscreteGaussianSampler<absl::uint128>::CreateGeneric(1024.0));
+  EXPECT_OK(u128_sampler->NumIterations(std::ldexp(1.0, 123)));
+  EXPECT_THAT(u128_sampler->NumIterations(1.7e37),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Effective standard deviation")));
+  EXPECT_THAT(u128_sampler->SampleWithIterations(1.7e37, 4, prng),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Effective standard deviation")));
 }
 
 template <typename Integer>
